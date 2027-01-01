@@ -85,6 +85,11 @@ class ReviewListItem(BaseModel):
     additions: int
     deletions: int
     findings_summary: FindingsSummary = Field(default_factory=FindingsSummary)
+    is_published_example: bool = False
+    published_at: datetime | None = None
+    submission_scope: str = "private"
+    analysis_mode: str = "ai_assisted"
+    ai_requests_count: int = 0
     created_at: datetime
     completed_at: datetime | None
 
@@ -118,6 +123,11 @@ class ReviewOut(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     findings_summary: FindingsSummary = Field(default_factory=FindingsSummary)
     dropped_findings_count: int = 0
+    is_published_example: bool = False
+    published_at: datetime | None = None
+    submission_scope: str = "private"
+    analysis_mode: str = "ai_assisted"
+    ai_requests_count: int = 0
     created_at: datetime
     completed_at: datetime | None
 
@@ -168,10 +178,26 @@ class ReviewOut(BaseModel):
                 "warnings": [str(w) for w in raw_warnings],
                 "findings_summary": f_summary,
                 "dropped_findings_count": dropped_cnt,
+                "is_published_example": bool(
+                    getattr(data, "is_published_example", False)
+                ),
+                "published_at": getattr(data, "published_at", None),
+                "submission_scope": getattr(data, "submission_scope", "private"),
+                "analysis_mode": getattr(data, "analysis_mode", "ai_assisted"),
+                "ai_requests_count": getattr(data, "ai_requests_count", 0) or 0,
                 "created_at": data.created_at,
                 "completed_at": data.completed_at,
             }
         return data
+
+
+class ReviewPublicationUpdate(BaseModel):
+    """Administrator payload to publish or unpublish a review as a public example."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    is_published_example: bool
+    verified_safe_for_public: bool = False
 
 
 class FindingOut(BaseModel):

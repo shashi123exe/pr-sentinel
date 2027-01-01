@@ -44,19 +44,22 @@ class GitHubClient:
         client: httpx.AsyncClient | None = None,
         retry_attempts: int = 2,
         backoff_factor: float = 0.5,
+        allow_env_token: bool = True,
     ) -> None:
         self._retry_attempts = retry_attempts
         self._backoff_factor = backoff_factor
 
-        # Resolve GitHub token from parameter or app settings
+        # Resolve GitHub token from parameter or app settings (only if allowed)
         if token is not None:
             if isinstance(token, str):
                 self._token: SecretStr | None = SecretStr(token) if token else None
             else:
                 self._token = token
-        else:
+        elif allow_env_token:
             settings = get_settings()
             self._token = settings.GITHUB_TOKEN
+        else:
+            self._token = None
 
         # Configure headers
         headers: dict[str, str] = {

@@ -2,19 +2,20 @@
 
 import logging
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.ai.gemini_client import GeminiClient, GeminiClientProtocol
 from app.ai.reviewer import AIReviewer
 from app.analysis.runner import StaticAnalysisRunner
-from app.config import get_settings
+from app.config import Settings, get_settings
 from app.context.keyword_retriever import KeywordSymbolRetriever
 from app.db.models import (
     AppSettings,
+    PublicUsageEvent,
     Review,
     ReviewStatus,
 )
@@ -46,6 +47,8 @@ class GraphDependencies:
         analysis_runner: StaticAnalysisRunner | None = None,
         model_name: str | None = None,
         timeout_seconds: float = 600.0,
+        submission_scope: str = "private",
+        app_config: Settings | None = None,
     ) -> None:
         self.session_factory = session_factory
         self.github_client = github_client
@@ -53,15 +56,32 @@ class GraphDependencies:
         self.analysis_runner = analysis_runner
         self.model_name = model_name
         self.timeout_seconds = timeout_seconds
+        self.submission_scope = submission_scope
+        self.app_config = app_config
         self._managed_github_client: GitHubClient | None = None
 
-    def get_github_client(self) -> GitHubClient:
-        """Return configured or injected GitHub API client."""
+    def get_app_config(self) -> Settings:
+        """Return injected or global application configuration."""
+        return self.app_config or get_settings()
+
+    def get_github_client(self, public_only: bool = False) -> GitHubClient:
+        """Return configured or injected GitHub API client.
+
+        When public_only=True (or submission_scope == 'public_visitor'), never
+        uses server-side GITHUB_TOKEN credentials.
+        """
         if self.github_client is not None:
             return self.github_client
         if self._managed_github_client is None:
-            token = get_settings().GITHUB_TOKEN
-            self._managed_github_client = GitHubClient(token=token)
+            use_public_only = public_only or (self.submission_scope == "public_visitor")
+            if use_public_only:
+                self._managed_github_client = GitHubClient(
+                    token=None,
+                    allow_env_token=False,
+                )
+            else:
+                token = self.get_app_config().GITHUB_TOKEN
+                self._managed_github_client = GitHubClient(token=token)
         return self._managed_github_client
 
     async def aclose(self) -> None:
@@ -76,7 +96,14 @@ class GraphDependencies:
             return self.analysis_runner
         return StaticAnalysisRunner()
 
-    def get_reviewer(self, app_settings: AppSettings | None = None) -> AIReviewer:
+    def get_reviewer(
+        self,
+        app_settings: AppSettings | None = None,
+        max_requests_budget: int | None = None,
+        allowed_models: set[str] | None = None,
+        max_output_tokens: int | None = None,
+        max_total_token_budget: int | None = None,
+    ) -> AIReviewer:
         """Return configured or injected AI reviewer."""
         client = self.gemini_client or GeminiClient()
         settings = app_settings
@@ -93,7 +120,16 @@ class GraphDependencies:
                     min_confidence=settings.min_confidence,
                     enabled_categories=settings.enabled_categories,
                 )
-        return AIReviewer(client=client, settings=settings)
+        kwargs: dict[str, Any] = {
+            "client": client,
+            "settings": settings,
+            "max_requests_budget": max_requests_budget,
+            "allowed_models": allowed_models,
+            "max_output_tokens": max_output_tokens,
+        }
+        if max_total_token_budget is not None:
+            kwargs["max_total_token_budget"] = max_total_token_budget
+        return AIReviewer(**kwargs)
 
 
 def update_review_stage(
@@ -118,6 +154,9 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
     """Fetch pull request metadata and changed files snapshot from GitHub."""
     review_id = state["review_id"]
     update_review_stage(deps.session_factory, review_id, "fetch_pr")
+    scope = state.get("submission_scope") or deps.submission_scope
+    is_public = scope == "public_visitor"
+    cfg = deps.get_app_config()
 
     try:
         parsed = parse_pr_url(state["pr_url"])
@@ -125,8 +164,30 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
         with deps.session_factory() as db:
             app_settings = db.scalar(select(AppSettings).where(AppSettings.id == 1))
 
-        gh_client = deps.get_github_client()
-        snapshot = await gh_client.fetch_pr_snapshot(parsed, app_settings)
+        effective_settings = app_settings
+        if is_public and app_settings is not None:
+            effective_settings = AppSettings(
+                id=app_settings.id,
+                max_files=min(app_settings.max_files, cfg.PUBLIC_MAX_FILES),
+                max_diff_bytes=min(
+                    app_settings.max_diff_bytes, cfg.PUBLIC_MAX_DIFF_BYTES
+                ),
+                min_confidence=app_settings.min_confidence,
+                enabled_categories=app_settings.enabled_categories,
+                gemini_model=app_settings.gemini_model,
+            )
+
+        gh_client = deps.get_github_client(public_only=is_public)
+        snapshot = await gh_client.fetch_pr_snapshot(parsed, effective_settings)
+
+        if is_public and snapshot.metadata.is_private:
+            raise AppError(
+                code="private_repo_not_allowed",
+                message=(
+                    "Only public GitHub repositories are supported in public demo mode."
+                ),
+                status_code=403,
+            )
 
         # Update database review record with initial metadata
         with deps.session_factory() as db:
@@ -190,6 +251,9 @@ async def process_diff(state: ReviewState, deps: GraphDependencies) -> dict[str,
     """Parse unified diff patches, filter unsupported files, and enforce caps."""
     review_id = state["review_id"]
     update_review_stage(deps.session_factory, review_id, "process_diff")
+    scope = state.get("submission_scope") or deps.submission_scope
+    is_public = scope == "public_visitor"
+    cfg = deps.get_app_config()
 
     try:
         raw_files = state.get("changed_files", [])
@@ -198,7 +262,28 @@ async def process_diff(state: ReviewState, deps: GraphDependencies) -> dict[str,
         with deps.session_factory() as db:
             app_settings = db.scalar(select(AppSettings).where(AppSettings.id == 1))
 
-        all_files, metrics = filter_and_process_files(changed_files, app_settings)
+        effective_settings = app_settings
+        if is_public:
+            base_max_files = (
+                app_settings.max_files if app_settings else cfg.PUBLIC_MAX_FILES
+            )
+            base_max_bytes = (
+                app_settings.max_diff_bytes
+                if app_settings
+                else cfg.PUBLIC_MAX_DIFF_BYTES
+            )
+            effective_settings = AppSettings(
+                id=app_settings.id if app_settings else 1,
+                max_files=min(base_max_files, cfg.PUBLIC_MAX_FILES),
+                max_diff_bytes=min(base_max_bytes, cfg.PUBLIC_MAX_DIFF_BYTES),
+                min_confidence=app_settings.min_confidence if app_settings else 0.5,
+                enabled_categories=(
+                    app_settings.enabled_categories if app_settings else []
+                ),
+                gemini_model=app_settings.gemini_model if app_settings else "",
+            )
+
+        all_files, metrics = filter_and_process_files(changed_files, effective_settings)
 
         # Collect hunks from eligible files
         hunks = [
@@ -410,9 +495,12 @@ async def retrieve_context(
 # Node E: ai_review
 # ==============================================================================
 async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, Any]:
-    """Execute Gemini AI review with token budgeting and AI-unavailable policy."""
+    """Execute Gemini AI review with token/request budgets and static-only fallback."""
     review_id = state["review_id"]
     update_review_stage(deps.session_factory, review_id, "ai_review")
+    scope = state.get("submission_scope") or deps.submission_scope
+    is_public = scope == "public_visitor"
+    cfg = deps.get_app_config()
 
     raw_proc = state.get("processed_files", [])
     proc_files = [ProcessedFile.model_validate(f) for f in raw_proc]
@@ -430,8 +518,113 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
     with deps.session_factory() as db:
         app_settings = db.scalar(select(AppSettings).where(AppSettings.id == 1))
 
-    try:
+    # Public demo mode AI safety & quota gates
+    if is_public:
+        if not cfg.PUBLIC_AI_ENABLED:
+            warnings = list(state.get("warnings", []))
+            warnings.append(
+                "Public AI review is disabled; completed using deterministic "
+                "static analysis only."
+            )
+            return {
+                "failed": False,
+                "raw_ai_findings": [],
+                "token_usage": {"in": 0, "out": 0, "model": ""},
+                "analysis_mode": "static_only",
+                "ai_requests_count": 0,
+                "warnings": warnings,
+            }
+
+        allowed_models = cfg.public_allowed_ai_models_list
+        if not allowed_models:
+            warnings = list(state.get("warnings", []))
+            warnings.append(
+                "No public AI models are allowlisted; completed using static "
+                "analysis only."
+            )
+            return {
+                "failed": False,
+                "raw_ai_findings": [],
+                "token_usage": {"in": 0, "out": 0, "model": ""},
+                "analysis_mode": "static_only",
+                "ai_requests_count": 0,
+                "warnings": warnings,
+            }
+
+        # Check global daily public AI request quota
+        remaining_daily_ai: int | None = None
+        if cfg.PUBLIC_AI_MAX_REQUESTS_PER_DAY > 0:
+            cutoff = datetime.now(UTC) - timedelta(hours=24)
+            with deps.session_factory() as db:
+                ai_used_today = (
+                    db.scalar(
+                        select(
+                            func.coalesce(
+                                func.sum(PublicUsageEvent.ai_requests_count), 0
+                            )
+                        ).where(PublicUsageEvent.created_at >= cutoff)
+                    )
+                    or 0
+                )
+            remaining_daily_ai = max(
+                0, cfg.PUBLIC_AI_MAX_REQUESTS_PER_DAY - int(ai_used_today)
+            )
+            if remaining_daily_ai <= 0:
+                warnings = list(state.get("warnings", []))
+                warnings.append(
+                    "Public daily AI request quota exhausted; completed using "
+                    "deterministic static analysis only."
+                )
+                return {
+                    "failed": False,
+                    "raw_ai_findings": [],
+                    "token_usage": {"in": 0, "out": 0, "model": ""},
+                    "analysis_mode": "quota_exhausted",
+                    "ai_requests_count": 0,
+                    "warnings": warnings,
+                }
+
+        # Select an allowlisted free-tier model (never fall back to paid models)
+        configured_model = (
+            app_settings.gemini_model.strip()
+            if app_settings and app_settings.gemini_model
+            else (cfg.GEMINI_MODEL.strip() if cfg.GEMINI_MODEL else "")
+        )
+        selected_public_model = (
+            configured_model
+            if configured_model in allowed_models
+            else allowed_models[0]
+        )
+        public_app_settings = AppSettings(
+            id=app_settings.id if app_settings else 1,
+            max_files=app_settings.max_files if app_settings else cfg.PUBLIC_MAX_FILES,
+            max_diff_bytes=(
+                app_settings.max_diff_bytes
+                if app_settings
+                else cfg.PUBLIC_MAX_DIFF_BYTES
+            ),
+            min_confidence=app_settings.min_confidence if app_settings else 0.5,
+            enabled_categories=(
+                app_settings.enabled_categories if app_settings else []
+            ),
+            gemini_model=selected_public_model,
+        )
+        per_review_req_cap = (
+            min(cfg.PUBLIC_AI_MAX_REQUESTS_PER_REVIEW, remaining_daily_ai)
+            if remaining_daily_ai is not None
+            else cfg.PUBLIC_AI_MAX_REQUESTS_PER_REVIEW
+        )
+        reviewer = deps.get_reviewer(
+            public_app_settings,
+            max_requests_budget=per_review_req_cap,
+            allowed_models=set(allowed_models),
+            max_output_tokens=cfg.PUBLIC_AI_MAX_OUTPUT_TOKENS_PER_REVIEW,
+            max_total_token_budget=cfg.PUBLIC_AI_MAX_INPUT_TOKENS_PER_REVIEW,
+        )
+    else:
         reviewer = deps.get_reviewer(app_settings)
+
+    try:
         ai_result = await reviewer.review(
             metadata=pr_meta,
             files=eligible,
@@ -450,6 +643,39 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
                 if ":" in first_err:
                     err_msg = first_err.split("]:", 1)[1].strip()
 
+            if is_public:
+                is_quota_err = err_code in {"ai_rate_limited", "ai_budget_exhausted"}
+                mode = "quota_exhausted" if is_quota_err else "static_only"
+                notice = (
+                    "AI provider quota exhausted; completed using deterministic "
+                    "static analysis only."
+                    if is_quota_err
+                    else "AI review unavailable; completed using deterministic "
+                    "static analysis only."
+                )
+                warnings = list(state.get("warnings", []))
+                warnings.append(notice)
+                return {
+                    "failed": False,
+                    "raw_ai_findings": [],
+                    "token_usage": {
+                        "in": ai_result.tokens_in,
+                        "out": ai_result.tokens_out,
+                        "model": ai_result.model,
+                    },
+                    "analysis_mode": mode,
+                    "ai_requests_count": ai_result.requests_used,
+                    "warnings": warnings,
+                    "errors": state.get("errors", [])
+                    + [
+                        {
+                            "code": err_code,
+                            "message": notice,
+                            "stage": "ai_review",
+                        }
+                    ],
+                }
+
             if has_static:
                 # Case 1: AI unavailable and static findings exist -> continue workflow
                 warnings = list(state.get("warnings", []))
@@ -462,6 +688,12 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
                         "out": ai_result.tokens_out,
                         "model": ai_result.model,
                     },
+                    "analysis_mode": (
+                        "quota_exhausted"
+                        if err_code == "ai_rate_limited"
+                        else "partial"
+                    ),
+                    "ai_requests_count": ai_result.requests_used,
                     "warnings": warnings,
                     "errors": state.get("errors", [])
                     + [
@@ -482,6 +714,8 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
                         "out": ai_result.tokens_out,
                         "model": ai_result.model,
                     },
+                    "analysis_mode": "failed",
+                    "ai_requests_count": ai_result.requests_used,
                     "errors": state.get("errors", [])
                     + [
                         {
@@ -502,6 +736,12 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
         for err in ai_result.errors:
             warnings.append(f"AI review warning: {err}")
 
+        analysis_mode = (
+            "partial"
+            if (ai_result.errors or state.get("tool_errors"))
+            else "ai_assisted"
+        )
+
         return {
             "raw_ai_findings": [f.model_dump() for f in ai_result.findings],
             "token_usage": {
@@ -510,6 +750,8 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
                 "model": ai_result.model,
             },
             "truncation": {"truncated": is_trunc, "reasons": reasons},
+            "analysis_mode": analysis_mode,
+            "ai_requests_count": ai_result.requests_used,
             "warnings": warnings,
             "failed": False,
         }
@@ -528,6 +770,11 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
             if isinstance(exc, AppError)
             else "AI review service is unavailable."
         )
+        reqs_used = (
+            int(exc.details.get("requests_used", 0))
+            if isinstance(exc, AppError) and exc.details
+            else 0
+        )
 
         logger.warning(
             "AI review encountered error for %s [%s]: %s (has_static=%s)",
@@ -537,12 +784,41 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
             has_static,
         )
 
+        if is_public:
+            is_quota_err = err_code in {"ai_rate_limited", "ai_budget_exhausted"}
+            mode = "quota_exhausted" if is_quota_err else "static_only"
+            notice = (
+                "AI quota exhausted; completed using deterministic static "
+                "analysis only."
+                if is_quota_err
+                else "AI review unavailable; completed using deterministic static "
+                "analysis only."
+            )
+            return {
+                "failed": False,
+                "raw_ai_findings": [],
+                "token_usage": {"in": 0, "out": 0, "model": ""},
+                "analysis_mode": mode,
+                "ai_requests_count": reqs_used,
+                "warnings": state.get("warnings", []) + [notice],
+                "errors": state.get("errors", [])
+                + [
+                    {
+                        "code": err_code,
+                        "message": notice,
+                        "stage": "ai_review",
+                    }
+                ],
+            }
+
         if has_static:
             # Case 1: AI unavailable and static findings exist -> continue workflow
             return {
                 "failed": False,
                 "raw_ai_findings": [],
                 "token_usage": {"in": 0, "out": 0, "model": ""},
+                "analysis_mode": "partial",
+                "ai_requests_count": reqs_used,
                 "warnings": state.get("warnings", []) + ["AI review unavailable"],
                 "errors": state.get("errors", [])
                 + [
@@ -559,6 +835,8 @@ async def ai_review(state: ReviewState, deps: GraphDependencies) -> dict[str, An
                 "failed": True,
                 "raw_ai_findings": [],
                 "token_usage": {"in": 0, "out": 0, "model": ""},
+                "analysis_mode": "failed",
+                "ai_requests_count": reqs_used,
                 "errors": state.get("errors", [])
                 + [{"code": err_code, "message": err_msg, "stage": "ai_review"}],
             }
@@ -651,6 +929,8 @@ async def persist_results(
                 truncation=state.get("truncation", {}),
                 warnings=state.get("warnings", []),
                 dropped_findings_count=state.get("dropped_findings_count", 0),
+                analysis_mode=state.get("analysis_mode", "ai_assisted"),
+                ai_requests_count=state.get("ai_requests_count", 0),
             )
             return {"failed": False}
 
@@ -686,6 +966,8 @@ async def fail_review(state: ReviewState, deps: GraphDependencies) -> dict[str, 
             if review:
                 review.status = ReviewStatus.FAILED
                 review.completed_at = datetime.now(UTC)
+                review.analysis_mode = "failed"
+                review.ai_requests_count = state.get("ai_requests_count", 0)
 
                 errors = state.get("errors", [])
                 if errors:
@@ -697,6 +979,14 @@ async def fail_review(state: ReviewState, deps: GraphDependencies) -> dict[str, 
                 elif not review.error_code:
                     review.error_code = "execution_failed"
                     review.error_message = "Review execution failed."
+
+                usage_event = db.scalar(
+                    select(PublicUsageEvent).where(
+                        PublicUsageEvent.review_id == review_id
+                    )
+                )
+                if usage_event is not None:
+                    usage_event.ai_requests_count = state.get("ai_requests_count", 0)
 
                 db.commit()
                 logger.info(

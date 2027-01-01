@@ -8,7 +8,9 @@
 #   and FastAPI Python 3.12 backend on a unified domain/port.
 # - Persistent Database: Neon Free Serverless PostgreSQL (0.5 GB SSD, no 30-day
 #   deletion limit). Configured via DATABASE_URL in Render Dashboard.
-# - LLM Engine: Google Gemini API Free Tier (gemini-2.5-pro / gemini-2.5-flash).
+# - LLM Engine: Public AI is DISABLED by default (`PUBLIC_AI_ENABLED=false`).
+#   Deterministic static analysis runs with zero external LLM cost.
+#   Admin-only optional Gemini usage requires explicit configuration.
 #
 # FREE-TIER OPERATIONAL CONSTRAINTS:
 # 1. Spin-down on idle: Web service automatically spins down after 15 minutes of
@@ -17,6 +19,8 @@
 #    and single instance (`numInstances: 1`) are strictly enforced.
 # 3. Persistent storage: SQLite is NOT supported on Render Free tier (ephemeral disk).
 #    Neon Free PostgreSQL MUST be configured via DATABASE_URL for durable data.
+# 4. Private defaults preserved: Setting PUBLIC_DEMO_MODE=false in Render Dashboard
+#    reverts this service to private access-token-gated operation without code changes.
 # ==============================================================================
 
 services:
@@ -33,27 +37,68 @@ services:
     numInstances: 1
     healthCheckPath: /api/health
     envVars:
+      # Single-service frontend serving
       - key: SERVE_FRONTEND
         value: "true"
-      # Database connection URL:
-      # Provide your Neon Free PostgreSQL connection string via Render Dashboard
-      # e.g. postgresql://user:password@ep-xyz.us-east-2.aws.neon.tech/neondb?sslmode=require
-      # PR Sentinel automatically normalizes postgres:// to postgresql+psycopg://
-      - key: DATABASE_URL
-        sync: false
-      # Daily rolling review limit (spending protection against Gemini LLM quota exhaustion)
+
+      # Controlled staged public access mode (static analysis only, no public AI cost)
+      # Keep PUBLIC_SUBMISSIONS_ENABLED="false" during initial production validation,
+      # then flip to "true" via Blueprint PR once smoke checks pass.
+      - key: PUBLIC_DEMO_MODE
+        value: "true"
+      - key: PUBLIC_SUBMISSIONS_ENABLED
+        value: "false"
+      - key: PUBLIC_AI_ENABLED
+        value: "false"
+      - key: REQUIRE_PRODUCTION_SAFEGUARDS
+        value: "true"
+
+      # Conservative rolling 24h public quota & workload bounds
+      - key: PUBLIC_MAX_REVIEWS_PER_DAY
+        value: "5"
+      - key: PUBLIC_MAX_REVIEWS_PER_VISITOR_PER_DAY
+        value: "2"
+      - key: PUBLIC_MAX_REVIEWS_PER_IP_PER_DAY
+        value: "3"
+      - key: PUBLIC_MAX_CONCURRENT_REVIEWS
+        value: "1"
+      - key: PUBLIC_MAX_PENDING_REVIEWS
+        value: "2"
+      - key: PUBLIC_MAX_FILES
+        value: "15"
+      - key: PUBLIC_MAX_DIFF_BYTES
+        value: "100000"
+      - key: PUBLIC_COOKIE_SECURE
+        value: "true"
+
+      # General rolling 24h review limit (admin/shared protection)
       - key: MAX_REVIEWS_PER_DAY
         value: "20"
+
+      # Operational settings
       - key: LOG_LEVEL
         value: INFO
+      # Set to the exact Render service HTTPS origin (comma-separated) in Dashboard
       - key: CORS_ORIGINS
-        value: "http://localhost:5173,http://127.0.0.1:5173"
-      # Sensitive secrets configured via Render Dashboard (never hardcoded in blueprint)
-      - key: GEMINI_API_KEY
         sync: false
+
+      # Required PostgreSQL database connection string (Neon Free PostgreSQL)
+      # PR Sentinel normalizes postgres:// and postgresql:// to postgresql+psycopg://
+      # Never leave unset in production — ephemeral SQLite disk loses data on restart.
+      - key: DATABASE_URL
+        sync: false
+
+      # Required secrets configured strictly via Render Dashboard (never hardcoded)
       - key: APP_ACCESS_TOKEN
         sync: false
+      # Auto-generated HMAC signing key supported by Render Blueprint spec
+      - key: PUBLIC_SESSION_SECRET
+        generateValue: true
+
+      # Optional integrations (leave blank for static-only public demo)
       - key: GITHUB_TOKEN
+        sync: false
+      - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
         sync: false

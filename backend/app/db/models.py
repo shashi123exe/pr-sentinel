@@ -113,6 +113,42 @@ class Review(Base):
         nullable=False,
         default=0,
     )
+    is_published_example: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )
+    published_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    owner_session_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    submitted_ip_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
+    submission_scope: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+        default="private",
+        server_default="private",
+    )
+    analysis_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="ai_assisted",
+        server_default="ai_assisted",
+    )
+    ai_requests_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -139,6 +175,8 @@ class Review(Base):
         Index("ix_reviews_created_at", "created_at"),
         Index("ix_reviews_owner_repo_pr_number", "owner", "repo", "pr_number"),
         Index("ix_reviews_status", "status"),
+        Index("ix_reviews_is_published_example", "is_published_example"),
+        Index("ix_reviews_owner_session_hash", "owner_session_hash"),
     )
 
 
@@ -253,3 +291,48 @@ class AppSettings(Base):
         nullable=False,
     )
     gemini_model: Mapped[str] = mapped_column(String(100), nullable=False, default="")
+
+
+class PublicUsageEvent(Base):
+    """Append-only usage ledger for non-replenishable public quota accounting."""
+
+    __tablename__ = "public_usage_events"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    review_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    visitor_session_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ip_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    ai_requests_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    ai_tokens_in: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    ai_tokens_out: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default="0",
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    __table_args__ = (
+        Index("ix_public_usage_events_created_at", "created_at"),
+        Index("ix_public_usage_events_review_id", "review_id"),
+        Index(
+            "ix_public_usage_events_visitor_created",
+            "visitor_session_hash",
+            "created_at",
+        ),
+        Index("ix_public_usage_events_ip_created", "ip_hash", "created_at"),
+    )

@@ -10,7 +10,8 @@
 
 html,
 body {
-  height: 100%;
+  min-height: 100%;
+  height: auto;
   width: 100%;
 }
 
@@ -22,7 +23,7 @@ body {
   font-size: 14px;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 #root {
@@ -49,7 +50,7 @@ p {
 }
 
 a {
-  color: var(--brand-blue);
+  color: var(--ps-amber);
   text-decoration: none;
 }
 
@@ -72,6 +73,7 @@ button {
   cursor: pointer;
   border: none;
   background: none;
+  color: inherit;
 }
 
 button:disabled {
@@ -81,7 +83,7 @@ button:disabled {
 
 /* Accessible Focus Rings */
 :focus-visible {
-  outline: none;
+  outline: 2px solid transparent;
   box-shadow: var(--shadow-focus);
 }
 

@@ -39,6 +39,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         else SessionLocal
     )
 
+    # 0. Enforce production startup safeguards before touching the database
+    app_settings = getattr(app.state, "settings", None) or get_settings()
+    app_settings.validate_production_safeguards()
+
     # 1. Initialize database tables and seed default AppSettings row
     init_db(engine_override=target_engine)
 
@@ -76,6 +80,15 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        if request.url.path.startswith("/api"):
+            response.headers["Cache-Control"] = "no-store, private"
+            response.headers["Pragma"] = "no-cache"
+            existing_vary = response.headers.get("Vary", "")
+            vary_tokens = [v.strip() for v in existing_vary.split(",") if v.strip()]
+            for header_name in ("Cookie", "X-Access-Token", "Authorization"):
+                if header_name not in vary_tokens:
+                    vary_tokens.append(header_name)
+            response.headers["Vary"] = ", ".join(vary_tokens)
         return response
 
 
@@ -93,8 +106,9 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         lifespan=lifespan,
     )
 
-    # Attach SlowAPI state
+    # Attach SlowAPI state (default limits enforced via API router dependency)
     application.state.limiter = limiter
+    application.state.settings = app_settings
 
     # GZip compression middleware (minimum response size 1000 bytes)
     application.add_middleware(GZipMiddleware, minimum_size=1000)
@@ -133,6 +147,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
         resolved_dist = raw_dist.resolve()
 
         @application.get("/{full_path:path}", include_in_schema=False)
+        @limiter.exempt
         async def serve_spa(request: Request, full_path: str) -> FileResponse:
             """Serve production frontend assets with SPA fallback for client routing."""
             # Ensure unknown /api requests return standard JSON 404 envelope, never HTML

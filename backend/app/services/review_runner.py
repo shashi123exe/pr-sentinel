@@ -19,6 +19,20 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_REVIEW_TIMEOUT_SECONDS = 600.0  # 10 minutes
 
+# Event-loop-scoped execution semaphores limiting concurrent active reviews
+_execution_semaphores: dict[tuple[int, int], asyncio.Semaphore] = {}
+
+
+def _get_execution_semaphore(limit: int) -> asyncio.Semaphore:
+    """Return an asyncio.Semaphore bound to the current running event loop."""
+    loop = asyncio.get_running_loop()
+    key = (id(loop), max(1, limit))
+    sem = _execution_semaphores.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(max(1, limit))
+        _execution_semaphores[key] = sem
+    return sem
+
 
 def _safety_mark_failed(
     session_factory: Callable[[], Session],
@@ -91,14 +105,19 @@ async def run_review(
                     ],
                 }
             pr_url = review.pr_url
+            submission_scope = (
+                getattr(review, "submission_scope", "private") or "private"
+            )
 
         # 2. Resolve compiled LangGraph state machine (compiled once per application)
         workflow_app = compiled_app or get_compiled_graph()
+        cfg = active_deps.get_app_config()
 
         # 3. Construct initial execution state
         initial_state: ReviewState = {
             "review_id": review_id,
             "pr_url": pr_url,
+            "submission_scope": submission_scope,
             "parsed_pr": None,
             "pr_meta": None,
             "changed_files": [],
@@ -113,23 +132,41 @@ async def run_review(
             "token_usage": {"in": 0, "out": 0, "model": ""},
             "truncation": {"truncated": False, "reasons": []},
             "warnings": [],
+            "analysis_mode": "ai_assisted",
+            "ai_requests_count": 0,
             "failed": False,
         }
 
-        # 4. Invoke graph execution under timeout and safety net
+        # 4. Invoke graph execution under bounded concurrency, timeout, and safety net
         try:
             logger.info(
-                "Starting workflow execution for review [%s] (timeout: %.1fs)",
+                "Starting workflow execution for review [%s] (scope=%s, timeout=%.1fs)",
                 review_id,
+                submission_scope,
                 timeout_seconds,
             )
-            final_state: ReviewState = await asyncio.wait_for(
-                workflow_app.ainvoke(
-                    initial_state,
-                    config={"configurable": {"deps": active_deps}},
-                ),
-                timeout=timeout_seconds,
-            )
+            if submission_scope == "public_visitor" or cfg.PUBLIC_DEMO_MODE:
+                semaphore = _get_execution_semaphore(cfg.PUBLIC_MAX_CONCURRENT_REVIEWS)
+
+                async def _run_bounded() -> ReviewState:
+                    async with semaphore:
+                        return await workflow_app.ainvoke(
+                            initial_state,
+                            config={"configurable": {"deps": active_deps}},
+                        )
+
+                final_state = await asyncio.wait_for(
+                    _run_bounded(),
+                    timeout=timeout_seconds,
+                )
+            else:
+                final_state = await asyncio.wait_for(
+                    workflow_app.ainvoke(
+                        initial_state,
+                        config={"configurable": {"deps": active_deps}},
+                    ),
+                    timeout=timeout_seconds,
+                )
             return final_state
 
         except TimeoutError:

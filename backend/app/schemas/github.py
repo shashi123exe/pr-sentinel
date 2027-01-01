@@ -22,6 +22,10 @@ class PRMetadata(BaseModel):
     changed_files: int = Field(default=0, ge=0, description="Count of changed files")
     html_url: str = Field(..., description="GitHub HTML web URL for the PR")
     merged: bool = Field(default=False, description="Whether the PR is merged")
+    is_private: bool = Field(
+        default=False,
+        description="Whether the target repository is marked private by GitHub",
+    )
 
     @classmethod
     def from_github_api(cls, data: dict[str, Any]) -> "PRMetadata":
@@ -29,9 +33,14 @@ class PRMetadata(BaseModel):
         user_info = data.get("user") or {}
         base_info = data.get("base") or {}
         head_info = data.get("head") or {}
+        base_repo = base_info.get("repo") or {}
+        head_repo = head_info.get("repo") or {}
 
-        # Determine merged status
+        # Determine merged status and repository visibility
         is_merged = bool(data.get("merged", False))
+        is_private = bool(base_repo.get("private", False)) or bool(
+            head_repo.get("private", False)
+        )
 
         return cls(
             title=data.get("title", ""),
@@ -46,6 +55,7 @@ class PRMetadata(BaseModel):
             changed_files=data.get("changed_files", 0) or 0,
             html_url=data.get("html_url", ""),
             merged=is_merged,
+            is_private=is_private,
         )
 
 

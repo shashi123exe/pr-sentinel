@@ -122,8 +122,8 @@ TEST_DATABASE_URL = os.getenv("TEST_DATABASE_URL")
 )
 def test_postgresql_connection_live() -> None:
     """Verify live PostgreSQL connectivity, driver binding, and query execution."""
-    validated_url = validate_test_database_url(TEST_DATABASE_URL)  # type: ignore[arg-type]
-    normalized_url = normalize_database_url(validated_url)
+    validate_test_database_url(TEST_DATABASE_URL)  # type: ignore[arg-type]
+    normalized_url = normalize_database_url(TEST_DATABASE_URL)  # type: ignore[arg-type]
     engine = build_engine(normalized_url)
     try:
         with engine.connect() as conn:

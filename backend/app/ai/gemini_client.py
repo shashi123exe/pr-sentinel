@@ -135,9 +135,46 @@ class GeminiClient:
         model: str,
     ) -> tuple[AIReviewResponse, int, int]:
         """Generate structured review with retry, backoff, and fallback parsing."""
+        (
+            resp,
+            tokens_in,
+            tokens_out,
+            _requests_used,
+        ) = await self.generate_review_with_budget(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            model=model,
+        )
+        return resp, tokens_in, tokens_out
+
+    async def generate_review_with_budget(
+        self,
+        prompt: str,
+        system_instruction: str,
+        model: str,
+        max_requests: int | None = None,
+        allowed_models: set[str] | None = None,
+        max_output_tokens: int | None = None,
+    ) -> tuple[AIReviewResponse, int, int, int]:
+        """Generate structured review with request budget and model allowlist."""
         from google.genai import types
 
+        if allowed_models is not None and model not in allowed_models:
+            raise AppError(
+                code="ai_model_not_allowed",
+                message=(
+                    f"Configured model '{model}' is not permitted in public demo mode."
+                ),
+                status_code=403,
+                details={"requests_used": 0},
+            )
+
         client = self._get_sdk_client()
+        output_cap = (
+            min(max_output_tokens, MAX_OUTPUT_TOKENS)
+            if max_output_tokens is not None
+            else MAX_OUTPUT_TOKENS
+        )
 
         # Build primary config with structured schema enforcement
         try:
@@ -146,7 +183,7 @@ class GeminiClient:
                 response_mime_type="application/json",
                 response_schema=AIReviewResponse,
                 temperature=0.2,
-                max_output_tokens=MAX_OUTPUT_TOKENS,
+                max_output_tokens=output_cap,
             )
         except (TypeError, ValueError) as exc:
             logger.warning(
@@ -157,15 +194,35 @@ class GeminiClient:
                 system_instruction=system_instruction,
                 response_mime_type="application/json",
                 temperature=0.2,
-                max_output_tokens=MAX_OUTPUT_TOKENS,
+                max_output_tokens=output_cap,
             )
 
         active_model = model
         attempt = 0
+        requests_used = 0
         backoff = INITIAL_BACKOFF_SECONDS
 
+        def _resolve_allowed_fallback(current_model: str) -> str | None:
+            candidate = FALLBACK_MODELS.get(current_model)
+            if not candidate:
+                return None
+            if allowed_models is not None and candidate not in allowed_models:
+                return None
+            return candidate
+
         while attempt < MAX_RETRY_ATTEMPTS:
+            if max_requests is not None and requests_used >= max_requests:
+                raise AppError(
+                    code="ai_budget_exhausted",
+                    message=(
+                        "Public AI request budget for this review has been reached."
+                    ),
+                    status_code=429,
+                    details={"requests_used": requests_used},
+                )
+
             attempt += 1
+            requests_used += 1
             try:
                 response = await asyncio.wait_for(
                     client.aio.models.generate_content(
@@ -185,6 +242,7 @@ class GeminiClient:
                             code="ai_blocked",
                             message="Gemini response was blocked by safety filters.",
                             status_code=422,
+                            details={"requests_used": requests_used},
                         )
 
                 # Extract token usage safely
@@ -214,12 +272,16 @@ class GeminiClient:
                         code="ai_invalid_response",
                         message="Gemini returned an empty response.",
                         status_code=502,
-                        details={"tokens_in": tokens_in, "tokens_out": tokens_out},
+                        details={
+                            "tokens_in": tokens_in,
+                            "tokens_out": tokens_out,
+                            "requests_used": requests_used,
+                        },
                     )
 
                 try:
                     review_response = AIReviewResponse.model_validate_json(raw_text)
-                    return review_response, tokens_in, tokens_out
+                    return review_response, tokens_in, tokens_out, requests_used
                 except Exception as parse_exc:
                     logger.warning(
                         "Failed to parse Gemini response as AIReviewResponse: %s",
@@ -229,7 +291,11 @@ class GeminiClient:
                         code="ai_invalid_response",
                         message="Gemini response did not match expected schema.",
                         status_code=502,
-                        details={"tokens_in": tokens_in, "tokens_out": tokens_out},
+                        details={
+                            "tokens_in": tokens_in,
+                            "tokens_out": tokens_out,
+                            "requests_used": requests_used,
+                        },
                     ) from parse_exc
 
             except (AppError, asyncio.CancelledError):
@@ -244,8 +310,10 @@ class GeminiClient:
                     active_model,
                 )
                 if attempt >= MAX_RETRY_ATTEMPTS:
-                    fallback_model = FALLBACK_MODELS.get(active_model)
-                    if fallback_model:
+                    fallback_model = _resolve_allowed_fallback(active_model)
+                    if fallback_model and (
+                        max_requests is None or requests_used < max_requests
+                    ):
                         logger.warning(
                             "%s timed out across %d attempts; falling back to %s",
                             active_model,
@@ -261,6 +329,7 @@ class GeminiClient:
                         code="ai_unavailable",
                         message="Gemini API request timed out.",
                         status_code=503,
+                        details={"requests_used": requests_used},
                     ) from timeout_exc
 
             except Exception as exc:
@@ -301,6 +370,7 @@ class GeminiClient:
                         else "ai_unavailable",
                         message="Gemini API authentication or permission failed.",
                         status_code=resolved_status,
+                        details={"requests_used": requests_used},
                     ) from exc
 
                 # 2. Permanent quota exhaustion (daily limit, billing, account cap)
@@ -327,9 +397,10 @@ class GeminiClient:
                         code="ai_rate_limited",
                         message="Gemini API daily quota exceeded.",
                         status_code=429,
+                        details={"requests_used": requests_used},
                     ) from exc
 
-                # 3. Fall back to gemini-3.6-flash if model returns 404
+                # 3. Fall back to gemini-3.6-flash if model returns 404 (if allowed)
                 is_not_found = (
                     status_code == 404
                     or "404" in err_str
@@ -342,15 +413,18 @@ class GeminiClient:
                     fallback_model = FALLBACK_MODELS.get(
                         active_model, "gemini-3.6-flash"
                     )
-                    logger.warning(
-                        "Model %s is unavailable; falling back to %s",
-                        active_model,
-                        fallback_model,
-                    )
-                    active_model = fallback_model
-                    attempt = 0
-                    backoff = INITIAL_BACKOFF_SECONDS
-                    continue
+                    if (
+                        allowed_models is None or fallback_model in allowed_models
+                    ) and (max_requests is None or requests_used < max_requests):
+                        logger.warning(
+                            "Model %s is unavailable; falling back to %s",
+                            active_model,
+                            fallback_model,
+                        )
+                        active_model = fallback_model
+                        attempt = 0
+                        backoff = INITIAL_BACKOFF_SECONDS
+                        continue
 
                 # 4. Check rate limiting (429) or transient server errors (500-504)
                 is_rate_limited = (
@@ -373,8 +447,10 @@ class GeminiClient:
                         err_str[:150],
                     )
                     if attempt >= MAX_RETRY_ATTEMPTS:
-                        fallback_model = FALLBACK_MODELS.get(active_model)
-                        if fallback_model:
+                        fallback_model = _resolve_allowed_fallback(active_model)
+                        if fallback_model and (
+                            max_requests is None or requests_used < max_requests
+                        ):
                             logger.warning(
                                 "%s exhausted retries; falling back to %s",
                                 active_model,
@@ -390,11 +466,13 @@ class GeminiClient:
                                 code="ai_rate_limited",
                                 message="Gemini API rate limit exceeded.",
                                 status_code=429,
+                                details={"requests_used": requests_used},
                             ) from exc
                         raise AppError(
                             code="ai_unavailable",
                             message="Gemini API is temporarily unavailable.",
                             status_code=503,
+                            details={"requests_used": requests_used},
                         ) from exc
                 else:
                     # Non-retryable client error
@@ -406,6 +484,7 @@ class GeminiClient:
                         code="ai_unavailable",
                         message="Gemini API invocation failed.",
                         status_code=503,
+                        details={"requests_used": requests_used},
                     ) from exc
 
             # Exponential backoff with jitter
@@ -418,6 +497,7 @@ class GeminiClient:
             code="ai_unavailable",
             message="Gemini API failed after maximum retry attempts.",
             status_code=503,
+            details={"requests_used": requests_used},
         )
 
 

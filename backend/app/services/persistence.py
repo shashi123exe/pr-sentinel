@@ -11,6 +11,7 @@ from app.db.models import (
     Category,
     Finding,
     FindingStatus,
+    PublicUsageEvent,
     Review,
     ReviewFile,
     ReviewStatus,
@@ -31,6 +32,8 @@ def save_review_results(
     truncation: dict[str, Any],
     warnings: list[str],
     dropped_findings_count: int = 0,
+    analysis_mode: str = "ai_assisted",
+    ai_requests_count: int = 0,
 ) -> None:
     """Persist review files, findings, token usage, truncation, and warnings atomically.
 
@@ -141,6 +144,17 @@ def save_review_results(
         review.llm_tokens_out = usage.get("out", 0)
         review.warnings = warnings
         review.dropped_findings_count = dropped_findings_count
+        review.analysis_mode = analysis_mode
+        review.ai_requests_count = ai_requests_count
+
+        # Update immutable public usage ledger if this review has a usage event
+        usage_event = session.scalar(
+            select(PublicUsageEvent).where(PublicUsageEvent.review_id == review_id)
+        )
+        if usage_event is not None:
+            usage_event.ai_requests_count = ai_requests_count
+            usage_event.ai_tokens_in = usage.get("in", 0)
+            usage_event.ai_tokens_out = usage.get("out", 0)
 
         session.commit()
         logger.info(

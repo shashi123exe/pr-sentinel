@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import get_settings
 from app.db.base import Base
+from app.db.migrations import run_schema_migrations
 from app.db.models import AppSettings, Category
 
 logger = logging.getLogger(__name__)
@@ -161,46 +162,13 @@ def seed_default_settings(db: Session) -> None:
 
 
 def init_db(engine_override: Engine | None = None) -> None:
-    """Create all tables and seed default configuration."""
+    """Create all tables, apply additive migrations, and seed default configuration."""
     target_engine = engine_override or engine
     logger.info("Initializing database schema on %s...", target_engine.url)
     Base.metadata.create_all(bind=target_engine)
 
-    # Safe SQLite migration: ensure dropped_findings_count and indexes exist
     try:
-        from sqlalchemy import inspect, text
-
-        with target_engine.connect() as conn:
-            inspector = inspect(conn)
-            table_names = inspector.get_table_names()
-            if "reviews" in table_names:
-                columns = [col["name"] for col in inspector.get_columns("reviews")]
-                if "dropped_findings_count" not in columns:
-                    conn.execute(
-                        text(
-                            "ALTER TABLE reviews ADD COLUMN dropped_findings_count "
-                            "INTEGER NOT NULL DEFAULT 0"
-                        )
-                    )
-                    conn.commit()
-                    logger.info("Migrated reviews table: added dropped_findings_count.")
-
-            if "findings" in table_names:
-                # Ensure composite indexes exist on pre-existing findings table
-                conn.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS ix_findings_review_id_status "
-                        "ON findings (review_id, status)"
-                    )
-                )
-                conn.execute(
-                    text(
-                        "CREATE INDEX IF NOT EXISTS ix_findings_review_id_category "
-                        "ON findings (review_id, category)"
-                    )
-                )
-                conn.commit()
-                logger.info("Ensured composite indexes exist on findings table.")
+        run_schema_migrations(target_engine)
     except Exception as exc:
         logger.warning("Database schema inspection or migration notice: %s", exc)
 

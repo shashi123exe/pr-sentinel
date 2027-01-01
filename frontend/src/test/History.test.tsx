@@ -83,8 +83,8 @@ describe('History Page', () => {
 
     expect(screen.getByText('google/guava')).toBeInTheDocument();
     expect(screen.getByText('@octocat')).toBeInTheDocument();
-    expect(screen.getByText('1C')).toBeInTheDocument();
-    expect(screen.getByText('2H')).toBeInTheDocument();
+    expect(screen.getByText('1 critical')).toBeInTheDocument();
+    expect(screen.getByText('2 high')).toBeInTheDocument();
   });
 
   it('filters reviews by status dropdown', async () => {
@@ -119,6 +119,7 @@ describe('History Page', () => {
       expect(screen.getByText('Add safe hashing utility')).toBeInTheDocument();
     });
 
+    fireEvent.click(screen.getByRole('button', { name: /actions for google\/guava #42/i }));
     const deleteBtn = screen.getByLabelText('Delete review for PR #42');
     fireEvent.click(deleteBtn);
 
@@ -148,6 +149,7 @@ describe('History Page', () => {
       expect(screen.getByText('Add safe hashing utility')).toBeInTheDocument();
     });
 
+    fireEvent.click(screen.getByRole('button', { name: /actions for google\/guava #42/i }));
     const deleteBtn = screen.getByLabelText('Delete review for PR #42');
     fireEvent.click(deleteBtn);
 
@@ -174,6 +176,7 @@ describe('History Page', () => {
       expect(screen.getByText('Add safe hashing utility')).toBeInTheDocument();
     });
 
+    fireEvent.click(screen.getByRole('button', { name: /actions for google\/guava #42/i }));
     const deleteBtn = screen.getByLabelText('Delete review for PR #42');
     fireEvent.click(deleteBtn);
 

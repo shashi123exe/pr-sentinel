@@ -17,14 +17,23 @@ from fastapi import (
 from fastapi import (
     status as http_status,
 )
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
+from app.api.auth import (
+    CallerContext,
+    ensure_review_access,
+    issue_visitor_session,
+    require_admin,
+    resolve_caller,
+    set_visitor_cookie,
+)
 from app.config import Settings, get_settings
 from app.db.models import (
     Category,
     Finding,
     FindingStatus,
+    PublicUsageEvent,
     Review,
     ReviewFile,
     ReviewStatus,
@@ -44,6 +53,7 @@ from app.schemas.review import (
     ReviewFileOut,
     ReviewListItem,
     ReviewOut,
+    ReviewPublicationUpdate,
 )
 from app.services.review_runner import run_review
 from app.services.url_parser import parse_pr_url
@@ -53,6 +63,25 @@ router = APIRouter(prefix="/reviews", tags=["reviews"])
 
 # Process-level mutex ensuring atomic rolling 24-hour limit checks across threads
 _review_limit_lock = threading.Lock()
+
+
+def _review_noun(count: int) -> str:
+    """Return singular or plural noun for quota messages."""
+    return "review" if count == 1 else "reviews"
+
+
+def _compute_retry_after_seconds(oldest_created_at: datetime | None) -> int:
+    """Calculate seconds until the oldest event exits the 24h rolling window."""
+    if oldest_created_at is None:
+        return 60
+    normalized = (
+        oldest_created_at.replace(tzinfo=UTC)
+        if oldest_created_at.tzinfo is None
+        else oldest_created_at.astimezone(UTC)
+    )
+    reset_at = normalized + timedelta(hours=24)
+    delta = int((reset_at - datetime.now(UTC)).total_seconds()) + 1
+    return max(1, delta)
 
 
 @router.post(
@@ -68,21 +97,172 @@ def create_review(
     background_tasks: BackgroundTasks,
     db: Annotated[Session, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
+    caller: Annotated[CallerContext, Depends(resolve_caller)],
 ) -> ReviewCreateResponse:
     """Submit a GitHub Pull Request for asynchronous review.
 
-    Validates the GitHub PR URL, commits a queued Review record, schedules
-    the LangGraph review workflow via FastAPI BackgroundTasks, and returns 202.
+    Validates the GitHub PR URL, enforces mode-appropriate quotas & concurrency,
+    persists a queued Review record, schedules the LangGraph workflow, and returns 202.
     """
+    is_public_visitor = settings.PUBLIC_DEMO_MODE and not caller.is_admin
+
+    if is_public_visitor and not settings.PUBLIC_SUBMISSIONS_ENABLED:
+        raise AppError(
+            code="public_submissions_disabled",
+            message=(
+                "Public PR submissions are currently disabled on this demo instance."
+            ),
+            status_code=http_status.HTTP_403_FORBIDDEN,
+        )
+
     # 1. Strictly validate and parse GitHub Pull Request URL
     parsed_pr = parse_pr_url(review_in.pr_url)
 
-    # 2. Concurrency-safe rolling 24-hour review limit check & atomic insertion
-    max_reviews = settings.MAX_REVIEWS_PER_DAY
+    new_visitor_token: str | None = None
+    visitor_hash = caller.visitor_session_hash
+    if is_public_visitor and not visitor_hash:
+        new_visitor_token, visitor_hash = issue_visitor_session(settings)
 
+    submission_scope = "public_visitor" if is_public_visitor else "private"
+    initial_mode = (
+        "static_only"
+        if (is_public_visitor and not settings.PUBLIC_AI_ENABLED)
+        else "ai_assisted"
+    )
+
+    # 2. Concurrency-safe rolling 24-hour limit checks & atomic insertion
     with _review_limit_lock:
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(hours=24)
+
+        if is_public_visitor:
+            # 2a. Reject excessive pending/queued work
+            running_count = (
+                db.scalar(
+                    select(func.count(Review.id)).where(
+                        Review.status == ReviewStatus.RUNNING
+                    )
+                )
+                or 0
+            )
+            queued_count = (
+                db.scalar(
+                    select(func.count(Review.id)).where(
+                        Review.status == ReviewStatus.QUEUED
+                    )
+                )
+                or 0
+            )
+            if (
+                running_count >= settings.PUBLIC_MAX_CONCURRENT_REVIEWS
+                and queued_count >= settings.PUBLIC_MAX_PENDING_REVIEWS
+            ):
+                raise AppError(
+                    code="queue_full",
+                    message=(
+                        "A review is currently running and the pending queue is full. "
+                        "Please wait a moment and try again."
+                    ),
+                    status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                    headers={"Retry-After": "30"},
+                )
+
+            # 2b. Global public rolling 24h limit (immutable usage ledger)
+            if settings.PUBLIC_MAX_REVIEWS_PER_DAY > 0:
+                global_used = (
+                    db.scalar(
+                        select(func.count(PublicUsageEvent.id)).where(
+                            PublicUsageEvent.created_at >= cutoff
+                        )
+                    )
+                    or 0
+                )
+                if global_used >= settings.PUBLIC_MAX_REVIEWS_PER_DAY:
+                    oldest_dt = db.scalar(
+                        select(func.min(PublicUsageEvent.created_at)).where(
+                            PublicUsageEvent.created_at >= cutoff
+                        )
+                    )
+                    retry_secs = _compute_retry_after_seconds(oldest_dt)
+                    raise AppError(
+                        code="public_daily_limit_reached",
+                        message=(
+                            "Global public demo limit reached "
+                            f"({settings.PUBLIC_MAX_REVIEWS_PER_DAY} "
+                            f"{_review_noun(settings.PUBLIC_MAX_REVIEWS_PER_DAY)} "
+                            "per 24 hours). Published example reviews remain "
+                            "available to browse."
+                        ),
+                        status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                        headers={"Retry-After": str(retry_secs)},
+                    )
+
+            # 2c. Visitor rolling 24h limit (immutable usage ledger)
+            if settings.PUBLIC_MAX_REVIEWS_PER_VISITOR_PER_DAY > 0 and visitor_hash:
+                visitor_used = (
+                    db.scalar(
+                        select(func.count(PublicUsageEvent.id)).where(
+                            PublicUsageEvent.created_at >= cutoff,
+                            PublicUsageEvent.visitor_session_hash == visitor_hash,
+                        )
+                    )
+                    or 0
+                )
+                if visitor_used >= settings.PUBLIC_MAX_REVIEWS_PER_VISITOR_PER_DAY:
+                    oldest_dt = db.scalar(
+                        select(func.min(PublicUsageEvent.created_at)).where(
+                            PublicUsageEvent.created_at >= cutoff,
+                            PublicUsageEvent.visitor_session_hash == visitor_hash,
+                        )
+                    )
+                    retry_secs = _compute_retry_after_seconds(oldest_dt)
+                    visitor_limit = settings.PUBLIC_MAX_REVIEWS_PER_VISITOR_PER_DAY
+                    visitor_noun = _review_noun(visitor_limit)
+                    raise AppError(
+                        code="visitor_daily_limit_reached",
+                        message=(
+                            "Your visitor session limit reached "
+                            f"({visitor_limit} {visitor_noun} "
+                            "per 24 hours). Please try again later."
+                        ),
+                        status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                        headers={"Retry-After": str(retry_secs)},
+                    )
+
+            # 2d. IP rolling 24h limit (immutable usage ledger)
+            if settings.PUBLIC_MAX_REVIEWS_PER_IP_PER_DAY > 0 and caller.ip_hash:
+                ip_used = (
+                    db.scalar(
+                        select(func.count(PublicUsageEvent.id)).where(
+                            PublicUsageEvent.created_at >= cutoff,
+                            PublicUsageEvent.ip_hash == caller.ip_hash,
+                        )
+                    )
+                    or 0
+                )
+                if ip_used >= settings.PUBLIC_MAX_REVIEWS_PER_IP_PER_DAY:
+                    oldest_dt = db.scalar(
+                        select(func.min(PublicUsageEvent.created_at)).where(
+                            PublicUsageEvent.created_at >= cutoff,
+                            PublicUsageEvent.ip_hash == caller.ip_hash,
+                        )
+                    )
+                    retry_secs = _compute_retry_after_seconds(oldest_dt)
+                    ip_limit = settings.PUBLIC_MAX_REVIEWS_PER_IP_PER_DAY
+                    ip_noun = _review_noun(ip_limit)
+                    raise AppError(
+                        code="ip_daily_limit_reached",
+                        message=(
+                            "Daily network limit reached "
+                            f"({ip_limit} {ip_noun} "
+                            "per 24 hours). Please try again later."
+                        ),
+                        status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                        headers={"Retry-After": str(retry_secs)},
+                    )
+
+        max_reviews = settings.MAX_REVIEWS_PER_DAY
         if max_reviews > 0:
-            cutoff = datetime.now(UTC) - timedelta(hours=24)
             active_count = (
                 db.scalar(
                     select(func.count(Review.id)).where(
@@ -92,6 +272,12 @@ def create_review(
                 or 0
             )
             if active_count >= max_reviews:
+                oldest_rev_dt = db.scalar(
+                    select(func.min(Review.created_at)).where(
+                        Review.created_at >= cutoff
+                    )
+                )
+                retry_secs = _compute_retry_after_seconds(oldest_rev_dt)
                 logger.warning(
                     "Daily review limit reached: %d reviews in rolling 24h (limit=%d)",
                     active_count,
@@ -100,13 +286,15 @@ def create_review(
                 raise AppError(
                     code="daily_limit_reached",
                     message=(
-                        f"Daily review limit reached ({max_reviews} reviews per "
+                        f"Daily review limit reached ({max_reviews} "
+                        f"{_review_noun(max_reviews)} per "
                         "24 hours). Please try again later."
                     ),
                     status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                    headers={"Retry-After": str(retry_secs)},
                 )
 
-        # Persist queued review record with canonical URL and parsed components
+        # Persist queued review record with ownership & scope metadata
         review_id = str(uuid.uuid4())
         new_review = Review(
             id=review_id,
@@ -117,11 +305,34 @@ def create_review(
             status=ReviewStatus.QUEUED,
             current_stage="queued",
             warnings=[],
-            created_at=datetime.now(UTC),
+            is_published_example=False,
+            owner_session_hash=visitor_hash if is_public_visitor else None,
+            submitted_ip_hash=caller.ip_hash if is_public_visitor else None,
+            submission_scope=submission_scope,
+            analysis_mode=initial_mode,
+            ai_requests_count=0,
+            created_at=now,
         )
         db.add(new_review)
+
+        if is_public_visitor:
+            db.add(
+                PublicUsageEvent(
+                    review_id=review_id,
+                    visitor_session_hash=visitor_hash,
+                    ip_hash=caller.ip_hash,
+                    ai_requests_count=0,
+                    ai_tokens_in=0,
+                    ai_tokens_out=0,
+                    created_at=now,
+                )
+            )
+
         db.commit()
         db.refresh(new_review)
+
+    if new_visitor_token is not None:
+        set_visitor_cookie(response, new_visitor_token, request, settings)
 
     # 3. Schedule background review execution with app's session factory
     session_factory = (
@@ -137,13 +348,18 @@ def create_review(
     background_tasks.add_task(
         run_review,
         review_id,
-        deps=GraphDependencies(session_factory=session_factory),
+        deps=GraphDependencies(
+            session_factory=session_factory,
+            submission_scope=submission_scope,
+            app_config=settings,
+        ),
         compiled_app=compiled_graph,
     )
 
     logger.info(
-        "Created queued review [%s] for %s/%s#%d (%s)",
+        "Created queued review [%s] (%s) for %s/%s#%d (%s)",
         review_id,
+        submission_scope,
         parsed_pr.owner,
         parsed_pr.repo,
         parsed_pr.number,
@@ -216,6 +432,8 @@ def _get_single_findings_summary(db: Session, review_id: str) -> FindingsSummary
 )
 def list_reviews(
     db: Annotated[Session, Depends(get_db)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    caller: Annotated[CallerContext, Depends(resolve_caller)],
     review_status: Annotated[
         ReviewStatus | None,
         Query(alias="status", description="Filter by review status"),
@@ -224,12 +442,52 @@ def list_reviews(
         str | None, Query(description="Filter by repository owner")
     ] = None,
     repo: Annotated[str | None, Query(description="Filter by repository name")] = None,
+    scope: Annotated[
+        str | None,
+        Query(
+            pattern="^(all|examples|mine)$",
+            description="Visibility filter: all, examples, or mine",
+        ),
+    ] = None,
     page: Annotated[int, Query(ge=1, description="Page number")] = 1,
     page_size: Annotated[int, Query(ge=1, le=100, description="Items per page")] = 20,
 ) -> Page[ReviewListItem]:
-    """Retrieve list of reviews with finding summaries, ordered newest first."""
+    """Retrieve authorized reviews with finding summaries, ordered newest first."""
     base_query = select(Review)
     count_query = select(func.count()).select_from(Review)
+
+    is_public_visitor = settings.PUBLIC_DEMO_MODE and not caller.is_admin
+    if is_public_visitor:
+        if scope == "examples":
+            visibility_clause = Review.is_published_example.is_(True)
+        elif scope == "mine":
+            if caller.visitor_session_hash:
+                visibility_clause = (
+                    Review.owner_session_hash == caller.visitor_session_hash
+                )
+            else:
+                visibility_clause = Review.id == ""  # Empty match
+        else:
+            if caller.visitor_session_hash:
+                visibility_clause = or_(
+                    Review.is_published_example.is_(True),
+                    Review.owner_session_hash == caller.visitor_session_hash,
+                )
+            else:
+                visibility_clause = Review.is_published_example.is_(True)
+
+        base_query = base_query.where(visibility_clause)
+        count_query = count_query.where(visibility_clause)
+    elif scope == "examples":
+        base_query = base_query.where(Review.is_published_example.is_(True))
+        count_query = count_query.where(Review.is_published_example.is_(True))
+    elif scope == "mine" and caller.visitor_session_hash:
+        base_query = base_query.where(
+            Review.owner_session_hash == caller.visitor_session_hash
+        )
+        count_query = count_query.where(
+            Review.owner_session_hash == caller.visitor_session_hash
+        )
 
     if review_status is not None:
         base_query = base_query.where(Review.status == review_status)
@@ -268,6 +526,7 @@ def list_reviews(
 def get_review(
     id: str,
     db: Annotated[Session, Depends(get_db)],
+    caller: Annotated[CallerContext, Depends(resolve_caller)],
 ) -> ReviewOut:
     """Retrieve details of a single review by UUID, including findings summary."""
     review = db.scalar(select(Review).where(Review.id == id))
@@ -277,6 +536,7 @@ def get_review(
             message=f"Review '{id}' not found.",
             status_code=http_status.HTTP_404_NOT_FOUND,
         )
+    ensure_review_access(review, caller)
     f_summary = _get_single_findings_summary(db, id)
     out = ReviewOut.model_validate(review)
     out.findings_summary = f_summary
@@ -291,6 +551,7 @@ def get_review(
 def list_review_findings(
     id: str,
     db: Annotated[Session, Depends(get_db)],
+    caller: Annotated[CallerContext, Depends(resolve_caller)],
     severity: Annotated[
         list[Severity] | None, Query(description="Filter by severity")
     ] = None,
@@ -328,6 +589,7 @@ def list_review_findings(
             message=f"Review '{id}' not found.",
             status_code=http_status.HTTP_404_NOT_FOUND,
         )
+    ensure_review_access(review, caller)
 
     base_query = select(Finding).where(Finding.review_id == id)
     count_query = (
@@ -416,6 +678,7 @@ def list_review_findings(
 def list_review_files(
     id: str,
     db: Annotated[Session, Depends(get_db)],
+    caller: Annotated[CallerContext, Depends(resolve_caller)],
     include_skipped: Annotated[bool, Query(description="Include skipped files")] = True,
     page: Annotated[int, Query(ge=1, description="Page number")] = 1,
     page_size: Annotated[int, Query(ge=1, le=100, description="Items per page")] = 50,
@@ -428,6 +691,7 @@ def list_review_files(
             message=f"Review '{id}' not found.",
             status_code=http_status.HTTP_404_NOT_FOUND,
         )
+    ensure_review_access(review, caller)
 
     base_query = select(ReviewFile).where(ReviewFile.review_id == id)
     count_query = (
@@ -466,6 +730,61 @@ def list_review_files(
     )
 
 
+@router.patch(
+    "/{id}/publication",
+    response_model=ReviewOut,
+    status_code=http_status.HTTP_200_OK,
+)
+def update_review_publication(
+    id: str,
+    publication_in: ReviewPublicationUpdate,
+    db: Annotated[Session, Depends(get_db)],
+    _: Annotated[None, Depends(require_admin)],
+) -> ReviewOut:
+    """Publish or unpublish a review as a curated public example (admin-only)."""
+    review = db.scalar(select(Review).where(Review.id == id))
+    if review is None:
+        raise AppError(
+            code="review_not_found",
+            message=f"Review '{id}' not found.",
+            status_code=http_status.HTTP_404_NOT_FOUND,
+        )
+
+    if publication_in.is_published_example:
+        if not publication_in.verified_safe_for_public:
+            raise AppError(
+                code="verification_required",
+                message=(
+                    "Publishing a public example requires deliberate verification "
+                    "that its content is safe for public display."
+                ),
+                status_code=http_status.HTTP_422_UNPROCESSABLE_CONTENT,
+            )
+        if review.status != ReviewStatus.COMPLETED:
+            raise AppError(
+                code="review_not_completed",
+                message="Only completed reviews may be published as public examples.",
+                status_code=http_status.HTTP_422_UNPROCESSABLE_CONTENT,
+            )
+        review.is_published_example = True
+        review.published_at = datetime.now(UTC)
+    else:
+        review.is_published_example = False
+        review.published_at = None
+
+    db.commit()
+    db.refresh(review)
+    f_summary = _get_single_findings_summary(db, id)
+    out = ReviewOut.model_validate(review)
+    out.findings_summary = f_summary
+    logger.info(
+        "Updated review [%s] public example status to %s.",
+        id,
+        review.is_published_example,
+    )
+    return out
+
+
 @router.delete(
     "/{id}",
     status_code=http_status.HTTP_204_NO_CONTENT,
@@ -474,6 +793,7 @@ def list_review_files(
 def delete_review(
     id: str,
     db: Annotated[Session, Depends(get_db)],
+    _: Annotated[None, Depends(require_admin)],
 ) -> Response:
     """Delete a review and cascade delete associated files and findings."""
     review = db.scalar(select(Review).where(Review.id == id))
