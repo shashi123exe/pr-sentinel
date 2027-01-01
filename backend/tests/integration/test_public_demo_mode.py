@@ -965,7 +965,9 @@ class TestDatabaseBackwardCompatibleMigration:
             assert legacy_row.submission_scope == "private"
         eng.dispose()
 
-    def test_quota_messages_use_singular_and_plural_grammar(self, tmp_path: Path) -> None:
+    def test_quota_messages_use_singular_and_plural_grammar(
+        self, tmp_path: Path
+    ) -> None:
         from app.api.reviews import _review_noun
 
         assert _review_noun(1) == "review"

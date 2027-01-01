@@ -216,12 +216,13 @@ def create_review(
                         )
                     )
                     retry_secs = _compute_retry_after_seconds(oldest_dt)
+                    visitor_limit = settings.PUBLIC_MAX_REVIEWS_PER_VISITOR_PER_DAY
+                    visitor_noun = _review_noun(visitor_limit)
                     raise AppError(
                         code="visitor_daily_limit_reached",
                         message=(
-                            f"Your visitor session limit reached "
-                            f"({settings.PUBLIC_MAX_REVIEWS_PER_VISITOR_PER_DAY} "
-                            f"{_review_noun(settings.PUBLIC_MAX_REVIEWS_PER_VISITOR_PER_DAY)} "
+                            "Your visitor session limit reached "
+                            f"({visitor_limit} {visitor_noun} "
                             "per 24 hours). Please try again later."
                         ),
                         status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
@@ -247,12 +248,13 @@ def create_review(
                         )
                     )
                     retry_secs = _compute_retry_after_seconds(oldest_dt)
+                    ip_limit = settings.PUBLIC_MAX_REVIEWS_PER_IP_PER_DAY
+                    ip_noun = _review_noun(ip_limit)
                     raise AppError(
                         code="ip_daily_limit_reached",
                         message=(
-                            f"Daily network limit reached "
-                            f"({settings.PUBLIC_MAX_REVIEWS_PER_IP_PER_DAY} "
-                            f"{_review_noun(settings.PUBLIC_MAX_REVIEWS_PER_IP_PER_DAY)} "
+                            "Daily network limit reached "
+                            f"({ip_limit} {ip_noun} "
                             "per 24 hours). Please try again later."
                         ),
                         status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
