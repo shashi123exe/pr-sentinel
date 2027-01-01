@@ -151,7 +151,7 @@ def test_postgres_legacy_migration_preserves_private_reviews() -> None:
                         pr_author VARCHAR(100) NOT NULL DEFAULT '',
                         base_sha VARCHAR(40) NOT NULL DEFAULT '',
                         head_sha VARCHAR(40) NOT NULL DEFAULT '',
-                        status VARCHAR(20) NOT NULL DEFAULT 'completed',
+                        status VARCHAR(20) NOT NULL DEFAULT 'COMPLETED',
                         current_stage VARCHAR(50) NOT NULL DEFAULT 'completed',
                         error_code VARCHAR(50),
                         error_message TEXT,
@@ -178,7 +178,7 @@ def test_postgres_legacy_migration_preserves_private_reviews() -> None:
                         (id, pr_url, owner, repo, pr_number, pr_title, status)
                     VALUES
                         ('leg-pg-1', 'https://github.com/org/repo/pull/7',
-                         'org', 'repo', 7, 'Existing Private PR', 'completed')
+                         'org', 'repo', 7, 'Existing Private PR', 'COMPLETED')
                     """
                 )
             )
