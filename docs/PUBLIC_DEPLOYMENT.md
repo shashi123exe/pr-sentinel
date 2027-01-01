@@ -18,7 +18,7 @@ This guide covers deploying PR Sentinel on Render Free Tier with Neon Free Postg
 
 - `SERVE_FRONTEND=true`
 - `PUBLIC_DEMO_MODE=true`
-- `PUBLIC_SUBMISSIONS_ENABLED=false` (staged launch setting; flip to `true` via Blueprint PR after smoke checks pass)
+- `PUBLIC_SUBMISSIONS_ENABLED=true` (active public static-analysis submissions; set to `false` for emergency pause while retaining published examples)
 - `PUBLIC_AI_ENABLED=false`
 - `REQUIRE_PRODUCTION_SAFEGUARDS=true` (enforces non-empty PostgreSQL `DATABASE_URL`, `APP_ACCESS_TOKEN`, and `PUBLIC_SESSION_SECRET` at startup)
 - `PUBLIC_MAX_REVIEWS_PER_DAY=5`
