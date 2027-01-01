@@ -39,6 +39,10 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         else SessionLocal
     )
 
+    # 0. Enforce production startup safeguards before touching the database
+    app_settings = getattr(app.state, "settings", None) or get_settings()
+    app_settings.validate_production_safeguards()
+
     # 1. Initialize database tables and seed default AppSettings row
     init_db(engine_override=target_engine)
 
@@ -104,6 +108,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     # Attach SlowAPI state (default limits enforced via API router dependency)
     application.state.limiter = limiter
+    application.state.settings = app_settings
 
     # GZip compression middleware (minimum response size 1000 bytes)
     application.add_middleware(GZipMiddleware, minimum_size=1000)

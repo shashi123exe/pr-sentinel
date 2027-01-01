@@ -41,13 +41,17 @@ services:
       - key: SERVE_FRONTEND
         value: "true"
 
-      # Controlled public access mode (static analysis only, no public AI cost)
+      # Controlled staged public access mode (static analysis only, no public AI cost)
+      # Keep PUBLIC_SUBMISSIONS_ENABLED="false" during initial production validation,
+      # then flip to "true" via Blueprint PR once smoke checks pass.
       - key: PUBLIC_DEMO_MODE
         value: "true"
       - key: PUBLIC_SUBMISSIONS_ENABLED
-        value: "true"
+        value: "false"
       - key: PUBLIC_AI_ENABLED
         value: "false"
+      - key: REQUIRE_PRODUCTION_SAFEGUARDS
+        value: "true"
 
       # Conservative rolling 24h public quota & workload bounds
       - key: PUBLIC_MAX_REVIEWS_PER_DAY
@@ -87,8 +91,9 @@ services:
       # Required secrets configured strictly via Render Dashboard (never hardcoded)
       - key: APP_ACCESS_TOKEN
         sync: false
+      # Auto-generated HMAC signing key supported by Render Blueprint spec
       - key: PUBLIC_SESSION_SECRET
-        sync: false
+        generateValue: true
 
       # Optional integrations (leave blank for static-only public demo)
       - key: GITHUB_TOKEN

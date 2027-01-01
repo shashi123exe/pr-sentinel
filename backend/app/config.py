@@ -142,6 +142,13 @@ class Settings(BaseSettings):
         default=None,
         description="Override Secure flag on visitor cookies; None auto-detects HTTPS",
     )
+    REQUIRE_PRODUCTION_SAFEGUARDS: bool = Field(
+        default=False,
+        description=(
+            "Fail fast at startup if required production PostgreSQL URL or secrets "
+            "are missing/unsafe (Render blueprint only; false preserves local dev)"
+        ),
+    )
 
     # CORS
     CORS_ORIGINS: str = Field(
@@ -182,6 +189,49 @@ class Settings(BaseSettings):
         return [
             m.strip() for m in self.PUBLIC_ALLOWED_AI_MODELS.split(",") if m.strip()
         ]
+
+    def validate_production_safeguards(self) -> None:
+        """Fail closed at startup when production safeguards are enabled."""
+        if not self.REQUIRE_PRODUCTION_SAFEGUARDS:
+            return
+
+        db_url = (self.DATABASE_URL or "").strip().lower()
+        if not db_url or db_url.startswith("sqlite"):
+            raise RuntimeError(
+                "Production startup blocked: DATABASE_URL must target PostgreSQL "
+                "(SQLite or empty DATABASE_URL is not permitted when "
+                "REQUIRE_PRODUCTION_SAFEGUARDS=true)."
+            )
+        if not (
+            db_url.startswith("postgres://")
+            or db_url.startswith("postgresql://")
+            or db_url.startswith("postgresql+psycopg://")
+        ):
+            raise RuntimeError(
+                "Production startup blocked: DATABASE_URL must use a PostgreSQL scheme."
+            )
+
+        admin_tok = (
+            self.APP_ACCESS_TOKEN.get_secret_value().strip()
+            if self.APP_ACCESS_TOKEN
+            else ""
+        )
+        if not admin_tok:
+            raise RuntimeError(
+                "Production startup blocked: APP_ACCESS_TOKEN must be configured."
+            )
+
+        if self.PUBLIC_DEMO_MODE:
+            session_sec = (
+                self.PUBLIC_SESSION_SECRET.get_secret_value().strip()
+                if self.PUBLIC_SESSION_SECRET
+                else ""
+            )
+            if not session_sec:
+                raise RuntimeError(
+                    "Production startup blocked: PUBLIC_SESSION_SECRET must be "
+                    "configured when PUBLIC_DEMO_MODE=true."
+                )
 
 
 @lru_cache
