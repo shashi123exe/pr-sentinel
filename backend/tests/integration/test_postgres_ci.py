@@ -120,3 +120,88 @@ def test_postgres_fresh_init_migrations_privacy_and_accounting() -> None:
             db2.commit()
     finally:
         eng.dispose()
+
+
+@pytest.mark.postgres
+@pytest.mark.skipif(
+    not TEST_DATABASE_URL,
+    reason="TEST_DATABASE_URL not set; skipping PostgreSQL legacy migration test",
+)
+def test_postgres_legacy_migration_preserves_private_reviews() -> None:
+    """Verify additive migration upgrades legacy PostgreSQL reviews safely."""
+    assert TEST_DATABASE_URL is not None
+    validate_test_database_url(TEST_DATABASE_URL)
+    base_url = normalize_database_url(TEST_DATABASE_URL)
+    schema_name = f"legacy_mig_{uuid.uuid4().hex[:8]}"
+
+    admin_eng = build_engine(base_url)
+    try:
+        with admin_eng.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema_name}"'))
+            conn.execute(
+                text(
+                    f"""
+                    CREATE TABLE "{schema_name}".reviews (
+                        id VARCHAR(36) PRIMARY KEY,
+                        pr_url VARCHAR(500) NOT NULL,
+                        owner VARCHAR(100) NOT NULL DEFAULT '',
+                        repo VARCHAR(100) NOT NULL DEFAULT '',
+                        pr_number INTEGER NOT NULL DEFAULT 0,
+                        pr_title VARCHAR(500) NOT NULL DEFAULT '',
+                        pr_author VARCHAR(100) NOT NULL DEFAULT '',
+                        base_sha VARCHAR(40) NOT NULL DEFAULT '',
+                        head_sha VARCHAR(40) NOT NULL DEFAULT '',
+                        status VARCHAR(20) NOT NULL DEFAULT 'completed',
+                        current_stage VARCHAR(50) NOT NULL DEFAULT 'completed',
+                        error_code VARCHAR(50),
+                        error_message TEXT,
+                        files_changed INTEGER NOT NULL DEFAULT 0,
+                        additions INTEGER NOT NULL DEFAULT 0,
+                        deletions INTEGER NOT NULL DEFAULT 0,
+                        truncated BOOLEAN NOT NULL DEFAULT FALSE,
+                        llm_model VARCHAR(100) NOT NULL DEFAULT '',
+                        llm_tokens_in INTEGER NOT NULL DEFAULT 0,
+                        llm_tokens_out INTEGER NOT NULL DEFAULT 0,
+                        warnings JSON,
+                        dropped_findings_count INTEGER NOT NULL DEFAULT 0,
+                        progress_percent INTEGER NOT NULL DEFAULT 100,
+                        created_at TIMESTAMPTZ DEFAULT NOW(),
+                        completed_at TIMESTAMPTZ
+                    )
+                    """
+                )
+            )
+            conn.execute(
+                text(
+                    f"""
+                    INSERT INTO "{schema_name}".reviews
+                        (id, pr_url, owner, repo, pr_number, pr_title, status)
+                    VALUES
+                        ('leg-pg-1', 'https://github.com/org/repo/pull/7',
+                         'org', 'repo', 7, 'Existing Private PR', 'completed')
+                    """
+                )
+            )
+
+        sep = "&" if "?" in base_url else "?"
+        scoped_url = f"{base_url}{sep}options=-csearch_path%3D{schema_name}"
+        scoped_eng = build_engine(scoped_url)
+        try:
+            init_db(engine_override=scoped_eng)
+            run_schema_migrations(scoped_eng)
+            SessionMaker = sessionmaker(
+                autocommit=False, autoflush=False, bind=scoped_eng
+            )
+            with SessionMaker() as db:
+                row = db.scalar(select(Review).where(Review.id == "leg-pg-1"))
+                assert row is not None
+                assert row.pr_title == "Existing Private PR"
+                assert row.is_published_example is False
+                assert row.submission_scope == "private"
+                assert row.ai_requests_count == 0
+        finally:
+            scoped_eng.dispose()
+    finally:
+        with admin_eng.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
+        admin_eng.dispose()

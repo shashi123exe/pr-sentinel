@@ -183,12 +183,47 @@ jobs:
 
       - name: Verify Render production container startup and health check
         run: |
-          echo "Starting Render production container in background (staged public static-only mode)..."
-          CONTAINER_ID=$(docker run -d -p 10000:10000 \
+          echo "1) Verifying production safeguard rejects missing PostgreSQL DATABASE_URL..."
+          if docker run --rm \
+            -e SERVE_FRONTEND=true \
+            -e REQUIRE_PRODUCTION_SAFEGUARDS=true \
+            -e PUBLIC_DEMO_MODE=true \
+            -e APP_ACCESS_TOKEN=do-not-leak-admin \
+            -e PUBLIC_SESSION_SECRET=do-not-leak-session \
+            pr-sentinel:production > /tmp/bad_startup.log 2>&1; then
+            echo "ERROR: Container unexpectedly started without PostgreSQL DATABASE_URL!"
+            cat /tmp/bad_startup.log
+            exit 1
+          fi
+          grep -q "PostgreSQL" /tmp/bad_startup.log
+          ! grep -q "do-not-leak-admin" /tmp/bad_startup.log
+          ! grep -q "do-not-leak-session" /tmp/bad_startup.log
+          echo "SAFEGUARD_REJECTION_OK"
+
+          echo "2) Starting disposable PostgreSQL container on isolated Docker network..."
+          docker network create ps-ci-net
+          PG_ID=$(docker run -d --name ps-ci-pg --network ps-ci-net \
+            -e POSTGRES_USER=ci_user \
+            -e POSTGRES_PASSWORD=ci_disposable_password \
+            -e POSTGRES_DB=pr_sentinel_test \
+            postgres:16-alpine)
+          for i in $(seq 1 20); do
+            if docker exec "$PG_ID" pg_isready -U ci_user -d pr_sentinel_test > /dev/null 2>&1; then
+              echo "PostgreSQL ready after ${i}s"
+              break
+            fi
+            sleep 1
+          done
+
+          echo "3) Starting Render production container with PostgreSQL + full production safeguards..."
+          CONTAINER_ID=$(docker run -d --name ps-ci-app --network ps-ci-net -p 10000:10000 \
+            -e DATABASE_URL=postgresql://ci_user:ci_disposable_password@ps-ci-pg:5432/pr_sentinel_test \
             -e SERVE_FRONTEND=true \
             -e PUBLIC_DEMO_MODE=true \
             -e PUBLIC_SUBMISSIONS_ENABLED=false \
             -e PUBLIC_AI_ENABLED=false \
+            -e REQUIRE_PRODUCTION_SAFEGUARDS=true \
+            -e PUBLIC_COOKIE_SECURE=true \
             -e APP_ACCESS_TOKEN=ci-disposable-admin-token \
             -e PUBLIC_SESSION_SECRET=ci-disposable-session-secret \
             pr-sentinel:production)
@@ -209,6 +244,10 @@ jobs:
           docker logs "$CONTAINER_ID"
 
           if [ "$HEALTHY" -eq 1 ]; then
+            echo "Confirming PostgreSQL init (no SQLite fallback)..."
+            docker logs "$CONTAINER_ID" 2>&1 | grep -q "postgresql"
+            ! docker logs "$CONTAINER_ID" 2>&1 | grep -q "sqlite"
+
             echo "Verifying /api/capabilities (staged public static-only, submissions disabled)..."
             CAPS=$(curl -sf http://localhost:10000/api/capabilities)
             echo "$CAPS"
@@ -230,8 +269,9 @@ jobs:
             curl -sf http://localhost:10000/history | grep -q "root"
           fi
 
-          docker stop "$CONTAINER_ID"
-          docker rm "$CONTAINER_ID"
+          docker stop "$CONTAINER_ID" "$PG_ID" || true
+          docker rm "$CONTAINER_ID" "$PG_ID" || true
+          docker network rm ps-ci-net || true
 
           if [ "$HEALTHY" -ne 1 ]; then
             echo "Health check failed!"
