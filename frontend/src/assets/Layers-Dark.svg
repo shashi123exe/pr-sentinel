@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" class="art" viewBox="0 0 460 344" aria-hidden="true">
+<defs><pattern id="grid" width="40" height="20" patternUnits="userSpaceOnUse"><path d="M0 10 20 0 40 10 20 20Z" fill="none" stroke="#343539" stroke-width=".85"/></pattern><radialGradient id="mask"><stop offset=".4" stop-color="white"/><stop offset="1" stop-color="black"/></radialGradient><mask id="fade"><ellipse cx="232" cy="182" rx="225" ry="165" fill="url(#mask)"/></mask><g id="page">
+<rect x="0" y="0" width="156" height="134" rx="8" fill="#1e2126" stroke="#575b65" stroke-width="1.2"/>
+<path d="M0 22H156" stroke="#575b65"/><g fill="#6c707a"><circle cx="12" cy="11" r="2.3"/><circle cx="21" cy="11" r="2.3"/><circle cx="30" cy="11" r="2.3"/></g>
+<path d="M16 36h22m7 0h28m-50 12h47m7 0h20m-66 57h52m6 0h26m-99 12h21" fill="none" stroke="#6c707a" stroke-width="4" stroke-linecap="round"/>
+</g>
+<g id="layer"><path d="M0 122V132Q0 140 8 140H148Q156 140 156 132V10L0 0Z" fill="#181a1e" stroke="#575b65"/><use xlink:href="#page"/></g>
+<g id="cross" stroke="#6c707a" stroke-width="1.2"><path d="M-5 0H5M0 -5V5"/></g></defs>
+<rect width="460" height="344" fill="url(#grid)" mask="url(#fade)"/>
+<use xlink:href="#cross" x="80" y="110"/><use xlink:href="#cross" x="400" y="110"/><use xlink:href="#cross" x="120" y="270"/><use xlink:href="#cross" x="360" y="270"/>
+<g transform="matrix(.97 .485 -.97 .485 230 165)"><use xlink:href="#layer"/><path d="M13 64H140M13 80H140" stroke="#6c707a" stroke-width="4"/></g>
+<g transform="matrix(.97 .485 -.97 .485 230 105)"><path d="M0 122V132Q0 140 8 140H148Q156 140 156 132V10L0 0Z" fill="#b44211" stroke="#ff8547"/><rect width="156" height="134" rx="8" fill="#ff8048" stroke="#ffa980"/><path d="M1 22H155M15 36H70M20 47H90M20 109H65M72 109H108M14 121H40" stroke="#b6491b" stroke-width="3"/></g>
+<path d="M101 111V230M381 122V241M251 186V306" stroke="#ff8048" stroke-dasharray="3 5"/>
+<g transform="matrix(.97 .485 -.97 .485 230 45)"><use xlink:href="#layer"/><rect x="8" y="58" width="140" height="16" fill="#3e2921"/><rect x="8" y="78" width="140" height="16" fill="#142b24"/>
+<path d="M14 66h10m9 0h62m7 0h24" stroke="#ff8048" stroke-width="3.5" stroke-linecap="round"/><path d="M14 86h10m-5 -5v10m14 -5h45m7 0h22" stroke="#6fd2a3" stroke-width="3.5" stroke-linecap="round"/></g>
+</svg>

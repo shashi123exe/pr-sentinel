@@ -56,7 +56,7 @@ describe('Settings Page', () => {
     const maxFilesInput = screen.getByLabelText(/maximum files per pr/i);
     fireEvent.change(maxFilesInput, { target: { value: '75' } });
 
-    const saveBtn = screen.getByRole('button', { name: /save settings/i });
+    const saveBtn = screen.getByRole('button', { name: /save changes/i });
     fireEvent.click(saveBtn);
 
     await waitFor(() => {

@@ -46,4 +46,7 @@ class ReviewState(TypedDict, total=False):
     truncation: dict[str, Any]
     warnings: list[str]
     dropped_findings_count: int
+    submission_scope: str
+    analysis_mode: str
+    ai_requests_count: int
     failed: bool

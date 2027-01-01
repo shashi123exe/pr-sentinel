@@ -4,7 +4,9 @@
  */
 
 import type {
+  AdminVerifyResponse,
   ApiErrorResponse,
+  CapabilitiesOut,
   FindingOut,
   FindingStatusUpdate,
   HealthResponse,
@@ -17,6 +19,7 @@ import type {
   ReviewFileOut,
   ReviewListItem,
   ReviewOut,
+  ReviewPublicationUpdate,
   SettingsOut,
   SettingsUpdate,
 } from '../types/api';
@@ -145,26 +148,34 @@ export function clearAccessToken(): void {
   } catch {}
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-  const url = `${BASE_URL}${endpoint}`;
-  const headers = new Headers(options.headers || {});
+export interface ApiRequestOptions extends RequestInit {
+  includeAuth?: boolean;
+}
 
-  // Inject access token from sessionStorage via X-Access-Token header
-  const token = getAccessToken();
-  if (token && !headers.has('X-Access-Token')) {
-    headers.set('X-Access-Token', token);
+async function request<T>(endpoint: string, options: ApiRequestOptions = {}): Promise<T> {
+  const { includeAuth = true, ...fetchOptions } = options;
+  const url = `${BASE_URL}${endpoint}`;
+  const headers = new Headers(fetchOptions.headers || {});
+
+  // Inject access token only when permitted and not already provided
+  if (includeAuth) {
+    const token = getAccessToken();
+    if (token && !headers.has('X-Access-Token')) {
+      headers.set('X-Access-Token', token);
+    }
   }
 
   if (!headers.has('Accept')) {
     headers.set('Accept', 'application/json');
   }
 
-  if (options.body && !headers.has('Content-Type')) {
+  if (fetchOptions.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
   const response = await fetch(url, {
-    ...options,
+    ...fetchOptions,
+    credentials: fetchOptions.credentials ?? 'same-origin',
     headers,
   });
 
@@ -173,7 +184,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   }
 
   if (!response.ok) {
-    if (response.status === 401) {
+    if (response.status === 401 && includeAuth) {
       clearAccessToken();
       if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
         window.dispatchEvent(new CustomEvent('pr-sentinel:unauthorized'));
@@ -222,14 +233,36 @@ export const apiClient = {
   /**
    * Health check endpoint
    */
-  async getHealth(options?: RequestInit): Promise<HealthResponse> {
+  async getHealth(options?: ApiRequestOptions): Promise<HealthResponse> {
     return request<HealthResponse>('/health', options);
+  },
+
+  /**
+   * Public capabilities & authorization snapshot
+   */
+  async getCapabilities(options?: ApiRequestOptions): Promise<CapabilitiesOut> {
+    return request<CapabilitiesOut>('/capabilities', options);
+  },
+
+  /**
+   * Explicitly verify an administrator token before storing it
+   */
+  async verifyAdminToken(token: string, options?: ApiRequestOptions): Promise<AdminVerifyResponse> {
+    return request<AdminVerifyResponse>('/auth/verify', {
+      ...options,
+      method: 'POST',
+      includeAuth: false,
+      headers: {
+        ...(options?.headers || {}),
+        'X-Access-Token': token.trim(),
+      },
+    });
   },
 
   /**
    * Submit a new PR for review
    */
-  async createReview(payload: ReviewCreate, options?: RequestInit): Promise<ReviewCreateResponse> {
+  async createReview(payload: ReviewCreate, options?: ApiRequestOptions): Promise<ReviewCreateResponse> {
     return request<ReviewCreateResponse>('/reviews', {
       ...options,
       method: 'POST',
@@ -242,12 +275,13 @@ export const apiClient = {
    */
   async listReviews(
     params: ListReviewsParams = {},
-    options?: RequestInit
+    options?: ApiRequestOptions
   ): Promise<Page<ReviewListItem>> {
     const searchParams = new URLSearchParams();
     if (params.status) searchParams.set('status', params.status);
     if (params.owner) searchParams.set('owner', params.owner);
     if (params.repo) searchParams.set('repo', params.repo);
+    if (params.scope) searchParams.set('scope', params.scope);
     if (params.page !== undefined) searchParams.set('page', String(params.page));
     if (params.page_size !== undefined) searchParams.set('page_size', String(params.page_size));
 
@@ -258,7 +292,7 @@ export const apiClient = {
   /**
    * Get single review details
    */
-  async getReview(id: string, options?: RequestInit): Promise<ReviewOut> {
+  async getReview(id: string, options?: ApiRequestOptions): Promise<ReviewOut> {
     return request<ReviewOut>(`/reviews/${encodeURIComponent(id)}`, options);
   },
 
@@ -268,7 +302,7 @@ export const apiClient = {
   async listReviewFindings(
     id: string,
     params: ListFindingsParams = {},
-    options?: RequestInit
+    options?: ApiRequestOptions
   ): Promise<Page<FindingOut>> {
     const searchParams = new URLSearchParams();
 
@@ -302,7 +336,7 @@ export const apiClient = {
   async listReviewFiles(
     id: string,
     params: ListFilesParams = {},
-    options?: RequestInit
+    options?: ApiRequestOptions
   ): Promise<Page<ReviewFileOut>> {
     const searchParams = new URLSearchParams();
     if (params.include_skipped !== undefined) {
@@ -319,9 +353,24 @@ export const apiClient = {
   },
 
   /**
+   * Publish or unpublish a review as a curated public example (admin-only)
+   */
+  async updateReviewPublication(
+    id: string,
+    payload: ReviewPublicationUpdate,
+    options?: ApiRequestOptions
+  ): Promise<ReviewOut> {
+    return request<ReviewOut>(`/reviews/${encodeURIComponent(id)}/publication`, {
+      ...options,
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  /**
    * Delete a review by ID
    */
-  async deleteReview(id: string, options?: RequestInit): Promise<void> {
+  async deleteReview(id: string, options?: ApiRequestOptions): Promise<void> {
     await request<void>(`/reviews/${encodeURIComponent(id)}`, {
       ...options,
       method: 'DELETE',
@@ -331,7 +380,7 @@ export const apiClient = {
   /**
    * Retrieve a single finding
    */
-  async getFinding(id: number, options?: RequestInit): Promise<FindingOut> {
+  async getFinding(id: number, options?: ApiRequestOptions): Promise<FindingOut> {
     return request<FindingOut>(`/findings/${id}`, options);
   },
 
@@ -341,7 +390,7 @@ export const apiClient = {
   async patchFinding(
     id: number,
     update: FindingStatusUpdate,
-    options?: RequestInit
+    options?: ApiRequestOptions
   ): Promise<FindingOut> {
     return request<FindingOut>(`/findings/${id}`, {
       ...options,
@@ -353,14 +402,14 @@ export const apiClient = {
   /**
    * Retrieve global application settings
    */
-  async getSettings(options?: RequestInit): Promise<SettingsOut> {
+  async getSettings(options?: ApiRequestOptions): Promise<SettingsOut> {
     return request<SettingsOut>('/settings', options);
   },
 
   /**
    * Update global application settings
    */
-  async updateSettings(update: SettingsUpdate, options?: RequestInit): Promise<SettingsOut> {
+  async updateSettings(update: SettingsUpdate, options?: ApiRequestOptions): Promise<SettingsOut> {
     return request<SettingsOut>('/settings', {
       ...options,
       method: 'PUT',

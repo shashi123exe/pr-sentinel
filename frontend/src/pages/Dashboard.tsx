@@ -10,6 +10,7 @@ import {
   ShieldAlert,
 } from 'lucide-react';
 import { apiClient } from '../api/client';
+import { useCapabilities } from '../context/capabilitiesStore';
 import type { ReviewListItem, ReviewStatus } from '../types/api';
 import { StatusPill } from '../components/badges/StatusPill';
 import { ErrorBanner } from '../components/common/ErrorBanner';
@@ -18,6 +19,8 @@ import { EmptyState } from '../components/common/EmptyState';
 import { TableSkeleton } from '../components/common/Skeleton';
 
 export const Dashboard: React.FC = () => {
+  const { hasProvider, capabilities, isLoadingCapabilities, isPublicDemoMode, isAdmin } =
+    useCapabilities();
   const [reviews, setReviews] = useState<ReviewListItem[]>([]);
   const [tableTotal, setTableTotal] = useState<number>(0);
   const [globalTotalCount, setGlobalTotalCount] = useState<number>(0);
@@ -27,17 +30,42 @@ export const Dashboard: React.FC = () => {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [refreshTrigger, setRefreshTrigger] = useState<number>(0);
 
+  const includeAuth =
+    !hasProvider || (!isLoadingCapabilities && (!isPublicDemoMode || isAdmin));
+
   useEffect(() => {
+    const handleAuthChange = () => {
+      setIsLoading(true);
+      setRefreshTrigger((prev) => prev + 1);
+    };
+
+    window.addEventListener('pr-sentinel:token-updated', handleAuthChange);
+    window.addEventListener('pr-sentinel:admin-logout', handleAuthChange);
+    return () => {
+      window.removeEventListener('pr-sentinel:token-updated', handleAuthChange);
+      window.removeEventListener('pr-sentinel:admin-logout', handleAuthChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (hasProvider && isLoadingCapabilities) {
+      return;
+    }
+
     const active = { current: true };
 
     // Fetch both global recent sample for accurate KPI metrics and filtered list for table
+    const reqOpts = includeAuth ? undefined : { includeAuth: false };
     Promise.all([
-      apiClient.listReviews({ page: 1, page_size: 20 }),
-      apiClient.listReviews({
-        status: statusFilter ? statusFilter : undefined,
-        page: 1,
-        page_size: 10,
-      }),
+      apiClient.listReviews({ page: 1, page_size: 20 }, reqOpts),
+      apiClient.listReviews(
+        {
+          status: statusFilter ? statusFilter : undefined,
+          page: 1,
+          page_size: 10,
+        },
+        reqOpts
+      ),
     ])
       .then(([globalData, tableData]) => {
         if (active.current) {
@@ -61,7 +89,7 @@ export const Dashboard: React.FC = () => {
     return () => {
       active.current = false;
     };
-  }, [statusFilter, refreshTrigger]);
+  }, [statusFilter, refreshTrigger, includeAuth, hasProvider, isLoadingCapabilities]);
 
   const handleManualRefresh = () => {
     setIsLoading(true);
@@ -115,6 +143,52 @@ export const Dashboard: React.FC = () => {
           onRetry={handleManualRefresh}
           onDismiss={() => setErrorMessage(null)}
         />
+      )}
+
+      {capabilities?.public_demo_mode && (
+        <div
+          className="review-alert alert-warning mb-4"
+          role="region"
+          aria-label="Public Demo Capabilities"
+          data-testid="public-mode-banner"
+        >
+          <ShieldAlert size={18} className="text-primary flex-shrink-0" />
+          <div style={{ flex: 1 }}>
+            <span className="font-semibold">
+              {isAdmin ? 'Administrator Mode Active' : 'Public Demo Mode'}
+            </span>{' '}
+            <span className="text-sm">
+              &bull;{' '}
+              {capabilities.ai_review_mode === 'ai_assisted'
+                ? 'AI + Static Analysis Enabled'
+                : capabilities.ai_review_mode === 'quota_exhausted'
+                  ? 'AI Quota Exhausted (Static Analysis Fallback)'
+                  : 'Static Analysis Only Mode'}
+              {!isAdmin && capabilities.limits.visitor_daily_reviews_limit > 0 && (
+                <>
+                  {' '}
+                  &bull; Visitor quota:{' '}
+                  <strong>
+                    {capabilities.limits.visitor_daily_reviews_remaining ?? 0}/
+                    {capabilities.limits.visitor_daily_reviews_limit}
+                  </strong>{' '}
+                  remaining today
+                </>
+              )}
+              {!isAdmin && capabilities.limits.global_daily_reviews_limit > 0 && (
+                <>
+                  {' '}
+                  &bull; Demo pool:{' '}
+                  <strong>
+                    {capabilities.limits.global_daily_reviews_remaining ?? 0}/
+                    {capabilities.limits.global_daily_reviews_limit}
+                  </strong>{' '}
+                  remaining
+                </>
+              )}
+            </span>
+          </div>
+        </div>
       )}
 
       {/* Metrics Stat Cards with honest, accurate scoping */}

@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from app.ai.gemini_client import (
+    GeminiClient,
     GeminiClientProtocol,
     resolve_model_name,
 )
@@ -40,11 +41,17 @@ class AIReviewer:
         settings: AppSettings | None = None,
         batch_token_budget: int = DEFAULT_BATCH_TOKEN_BUDGET,
         max_total_token_budget: int = DEFAULT_MAX_TOTAL_TOKEN_BUDGET,
+        max_requests_budget: int | None = None,
+        allowed_models: set[str] | None = None,
+        max_output_tokens: int | None = None,
     ) -> None:
         self.client = client
         self.settings = settings
         self.batch_token_budget = batch_token_budget
         self.max_total_token_budget = max_total_token_budget
+        self.max_requests_budget = max_requests_budget
+        self.allowed_models = allowed_models
+        self.max_output_tokens = max_output_tokens
 
     async def review(
         self,
@@ -74,6 +81,12 @@ class AIReviewer:
             self.settings.gemini_model if self.settings else None
         )
         model_name = resolve_model_name(app_model)
+        if self.allowed_models is not None and model_name not in self.allowed_models:
+            raise AppError(
+                code="ai_model_not_allowed",
+                message=(f"Model '{model_name}' is not permitted in public demo mode."),
+                status_code=403,
+            )
 
         # 2. Filter eligible code files with diff patches
         eligible_files = [f for f in files if f.skipped_reason is None and f.patch]
@@ -85,6 +98,7 @@ class AIReviewer:
                 model=model_name,
                 truncated=False,
                 batches=0,
+                requests_used=0,
                 errors=[],
                 dropped_content=[],
             )
@@ -204,20 +218,73 @@ class AIReviewer:
                 )
             )
 
-        # 6. Execute batches sequentially with invalid response repair
+        # 6. Execute batches sequentially with invalid response repair and request caps
         all_findings: list[AIFinding] = []
         total_tokens_in = 0
         total_tokens_out = 0
+        requests_used = 0
         errors: list[str] = []
 
+        async def _call_model(prompt_text: str) -> tuple[Any, int, int]:
+            nonlocal requests_used
+            remaining = (
+                max(0, self.max_requests_budget - requests_used)
+                if self.max_requests_budget is not None
+                else None
+            )
+            if remaining is not None and remaining <= 0:
+                raise AppError(
+                    code="ai_budget_exhausted",
+                    message=(
+                        "Public AI request budget for this review has been reached."
+                    ),
+                    status_code=429,
+                )
+
+            if isinstance(self.client, GeminiClient):
+                try:
+                    (
+                        resp,
+                        t_in,
+                        t_out,
+                        call_reqs,
+                    ) = await self.client.generate_review_with_budget(
+                        prompt=prompt_text,
+                        system_instruction=SYSTEM_PROMPT,
+                        model=model_name,
+                        max_requests=remaining,
+                        allowed_models=self.allowed_models,
+                        max_output_tokens=self.max_output_tokens,
+                    )
+                    requests_used += call_reqs
+                    return resp, t_in, t_out
+                except AppError as exc:
+                    if exc.details and "requests_used" in exc.details:
+                        requests_used += int(exc.details["requests_used"])
+                    raise
+
+            requests_used += 1
+            return await self.client.generate_review(
+                prompt=prompt_text,
+                system_instruction=SYSTEM_PROMPT,
+                model=model_name,
+            )
+
         for batch_idx, (b_files, b_snips, b_finds) in enumerate(batches):
+            if (
+                self.max_requests_budget is not None
+                and requests_used >= self.max_requests_budget
+            ):
+                truncated = True
+                errors.append(
+                    f"Batch {batch_idx + 1} skipped [ai_budget_exhausted]: "
+                    "AI request budget reached."
+                )
+                break
+
             user_prompt = build_user_prompt(metadata, b_files, b_snips, b_finds)
             try:
-                resp, t_in, t_out = await self.client.generate_review(
-                    prompt=user_prompt,
-                    system_instruction=SYSTEM_PROMPT,
-                    model=model_name,
-                )
+                resp, t_in, t_out = await _call_model(user_prompt)
                 all_findings.extend(resp.findings)
                 total_tokens_in += t_in
                 total_tokens_out += t_out
@@ -228,6 +295,17 @@ class AIReviewer:
                     if exc.details:
                         total_tokens_in += exc.details.get("tokens_in", 0)
                         total_tokens_out += exc.details.get("tokens_out", 0)
+
+                    if (
+                        self.max_requests_budget is not None
+                        and requests_used >= self.max_requests_budget
+                    ):
+                        truncated = True
+                        errors.append(
+                            f"Batch {batch_idx + 1} repair skipped "
+                            "[ai_budget_exhausted]: AI request budget reached."
+                        )
+                        continue
 
                     # Attempt exactly ONCE to repair invalid or malformed output
                     logger.warning(
@@ -241,11 +319,7 @@ class AIReviewer:
                         + "JSON ONLY matching the schema with a 'findings' list."
                     )
                     try:
-                        resp, r_in, r_out = await self.client.generate_review(
-                            prompt=repair_prompt,
-                            system_instruction=SYSTEM_PROMPT,
-                            model=model_name,
-                        )
+                        resp, r_in, r_out = await _call_model(repair_prompt)
                         all_findings.extend(resp.findings)
                         total_tokens_in += r_in
                         total_tokens_out += r_out
@@ -288,6 +362,7 @@ class AIReviewer:
             model=model_name,
             truncated=truncated,
             batches=len(batches),
+            requests_used=requests_used,
             errors=errors,
             dropped_content=dropped_content,
         )

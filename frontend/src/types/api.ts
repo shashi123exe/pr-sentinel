@@ -11,6 +11,13 @@ export type FindingStatus = 'open' | 'approved' | 'dismissed';
 
 export type Source = 'static' | 'ai';
 
+export type AnalysisMode =
+  | 'ai_assisted'
+  | 'static_only'
+  | 'partial'
+  | 'quota_exhausted'
+  | 'failed';
+
 export type Category =
   | 'logic_bug'
   | 'security'
@@ -98,6 +105,11 @@ export interface ReviewListItem {
   additions: number;
   deletions: number;
   findings_summary: FindingsSummary;
+  is_published_example?: boolean;
+  published_at?: string | null;
+  submission_scope?: string;
+  analysis_mode?: AnalysisMode | string;
+  ai_requests_count?: number;
   created_at: string;
   completed_at: string | null;
 }
@@ -127,8 +139,51 @@ export interface ReviewOut {
   warnings: string[];
   findings_summary: FindingsSummary;
   dropped_findings_count: number;
+  is_published_example?: boolean;
+  published_at?: string | null;
+  submission_scope?: string;
+  analysis_mode?: AnalysisMode | string;
+  ai_requests_count?: number;
   created_at: string;
   completed_at: string | null;
+}
+
+export interface ReviewPublicationUpdate {
+  is_published_example: boolean;
+  verified_safe_for_public: boolean;
+}
+
+export interface PublicLimitsOut {
+  max_files: number;
+  max_diff_bytes: number;
+  global_daily_reviews_limit: number;
+  global_daily_reviews_remaining: number | null;
+  visitor_daily_reviews_limit: number;
+  visitor_daily_reviews_remaining: number | null;
+  max_concurrent_reviews: number;
+  active_reviews_count: number;
+  ai_daily_requests_limit: number;
+  ai_daily_requests_remaining: number | null;
+  next_quota_reset_at: string | null;
+}
+
+export interface CapabilitiesOut {
+  public_demo_mode: boolean;
+  public_submissions_enabled: boolean;
+  public_submissions_available: boolean;
+  published_examples_count: number;
+  published_examples_available: boolean;
+  ai_review_available: boolean;
+  ai_review_mode: 'ai_assisted' | 'static_only' | 'quota_exhausted' | string;
+  allowed_ai_models: string[];
+  authenticated_admin: boolean;
+  admin_auth_configured: boolean;
+  limits: PublicLimitsOut;
+}
+
+export interface AdminVerifyResponse {
+  authenticated: boolean;
+  role: string;
 }
 
 export interface FindingOut {
@@ -226,6 +281,7 @@ export interface ListReviewsParams {
   status?: ReviewStatus;
   owner?: string;
   repo?: string;
+  scope?: 'all' | 'examples' | 'mine';
   page?: number;
   page_size?: number;
 }

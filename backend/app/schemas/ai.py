@@ -121,6 +121,11 @@ class AIReviewResult(BaseModel):
         ge=0,
         description="Number of batches dispatched to the model",
     )
+    requests_used: int = Field(
+        default=0,
+        ge=0,
+        description="Total Gemini API requests attempted (incl. retries/fallbacks)",
+    )
     errors: list[str] = Field(
         default_factory=list,
         description="Non-fatal errors or repair failure notes recorded during batch",
