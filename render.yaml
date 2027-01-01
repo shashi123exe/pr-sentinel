@@ -35,19 +35,20 @@ services:
     plan: free
     region: oregon
     numInstances: 1
+    autoDeployTrigger: checksPass
     healthCheckPath: /api/health
     envVars:
       # Single-service frontend serving
       - key: SERVE_FRONTEND
         value: "true"
 
-      # Controlled staged public access mode (static analysis only, no public AI cost)
-      # Keep PUBLIC_SUBMISSIONS_ENABLED="false" during initial production validation,
-      # then flip to "true" via Blueprint PR once smoke checks pass.
+      # Controlled public access mode (static analysis only, no public AI cost)
+      # Emergency stop: set PUBLIC_SUBMISSIONS_ENABLED="false" to pause new
+      # submissions while keeping published examples readable.
       - key: PUBLIC_DEMO_MODE
         value: "true"
       - key: PUBLIC_SUBMISSIONS_ENABLED
-        value: "false"
+        value: "true"
       - key: PUBLIC_AI_ENABLED
         value: "false"
       - key: REQUIRE_PRODUCTION_SAFEGUARDS
