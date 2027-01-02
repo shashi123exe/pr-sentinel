@@ -544,7 +544,10 @@ export const PublicWorkspace: React.FC = () => {
                   <span className="ps-recent-count">
                     {rev.status === 'queued' || rev.status === 'running'
                       ? 'Processing'
-                      : `${rev.findings_summary?.total ?? 0} ${(rev.findings_summary?.total ?? 0) === 1 ? 'finding' : 'findings'}`}
+                      : rev.status === 'failed' &&
+                          (rev.findings_summary?.total ?? 0) === 0
+                        ? 'Analysis unavailable'
+                        : `${rev.findings_summary?.total ?? 0} ${(rev.findings_summary?.total ?? 0) === 1 ? 'finding' : 'findings'}`}
                   </span>
                 </div>
               </Link>

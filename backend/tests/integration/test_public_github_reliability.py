@@ -518,3 +518,210 @@ def test_get_review_sanitizes_legacy_errors_for_visitors_only() -> None:
         stored = db.scalar(select(Review).where(Review.id == "rev-legacy"))
         assert stored is not None
         assert stored.error_message == legacy_msg
+
+
+# ==============================================================================
+# 6. Step 6E.3: Env-Var Credential Redaction, No Cooldown Self-Extension,
+#    Visibility Null Fail-Closed, and Restored Direct HTTP Error Tests
+# ==============================================================================
+
+
+def test_settings_env_var_validation_hides_raw_secrets(monkeypatch) -> None:
+    dummy_tok = "ghp_DUMMY_ENV_SECRET_TOKEN_123456"
+    dummy_other = "AIzaDUMMY_GEMINI_SECRET_654321"
+    monkeypatch.setenv("GITHUB_TOKEN", dummy_tok)
+    monkeypatch.setenv("PUBLIC_GITHUB_READ_TOKEN", dummy_tok)
+    monkeypatch.setenv("GEMINI_API_KEY", dummy_other)
+
+    with pytest.raises(ValueError) as exc_info:
+        Settings(_env_file=None)
+
+    assert dummy_tok not in str(exc_info.value)
+    assert dummy_tok not in repr(exc_info.value)
+    assert dummy_other not in str(exc_info.value)
+    assert dummy_other not in repr(exc_info.value)
+
+    # Identical tokens with surrounding whitespace
+    monkeypatch.setenv("PUBLIC_GITHUB_READ_TOKEN", f"  {dummy_tok}  ")
+    with pytest.raises(ValueError) as exc_info_ws:
+        Settings(_env_file=None)
+    assert dummy_tok not in str(exc_info_ws.value)
+    assert dummy_tok not in repr(exc_info_ws.value)
+
+    # Distinct tokens succeed
+    monkeypatch.setenv("PUBLIC_GITHUB_READ_TOKEN", "github_pat_DUMMY_DISTINCT_999")
+    cfg_ok = Settings(_env_file=None)
+    assert cfg_ok.PUBLIC_GITHUB_READ_TOKEN is not None
+
+    # Missing optional public token succeeds
+    monkeypatch.delenv("PUBLIC_GITHUB_READ_TOKEN", raising=False)
+    cfg_missing = Settings(_env_file=None)
+    assert cfg_missing.PUBLIC_GITHUB_READ_TOKEN is None
+
+    # Invalid unrelated field with dummy secrets present hides raw inputs
+    monkeypatch.setenv("PUBLIC_MAX_FILES", "not-an-int")
+    with pytest.raises(ValueError) as exc_info_bad:
+        Settings(_env_file=None)
+    assert dummy_tok not in str(exc_info_bad.value)
+    assert dummy_other not in str(exc_info_bad.value)
+    assert "not-an-int" not in repr(exc_info_bad.value)
+
+
+def test_explicit_null_visibility_fails_closed() -> None:
+    payload = _make_pr_payload(
+        base_repo={"private": False, "visibility": None},
+        head_repo={"private": False, "visibility": "public"},
+        use_default_base=False,
+        use_default_head=False,
+    )
+    assert PRMetadata.from_github_api(payload).is_private is None
+
+    payload_head = _make_pr_payload(
+        base_repo={"private": False, "visibility": "public"},
+        head_repo={"private": False, "visibility": None},
+        use_default_base=False,
+        use_default_head=False,
+    )
+    assert PRMetadata.from_github_api(payload_head).is_private is None
+
+
+@pytest.mark.asyncio
+async def test_locally_blocked_queued_jobs_do_not_extend_cooldown() -> None:
+    now = datetime.now(UTC)
+    original_deadline = now + timedelta(seconds=10)
+    record_public_github_rate_limit(original_deadline, now=now)
+
+    engine = create_engine(
+        "sqlite://",
+        connect_args={"check_same_thread": False},
+        poolclass=StaticPool,
+    )
+    Base.metadata.create_all(bind=engine)
+    TestingSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+    class FailIfCalledClient:
+        async def fetch_pr_snapshot(self, *args, **kwargs):
+            raise AssertionError("Must not call GitHub during active cooldown")
+
+    deps = GraphDependencies(
+        session_factory=TestingSessionLocal,
+        github_client=FailIfCalledClient(),  # type: ignore[arg-type]
+        submission_scope="public_visitor",
+        app_config=Settings(PUBLIC_DEMO_MODE=True),
+    )
+
+    # Run multiple queued public jobs during the 10-second cooldown
+    for idx in range(3):
+        result = await fetch_pr(
+            {
+                "review_id": f"rev-blocked-{idx}",
+                "pr_url": "https://github.com/octocat/repo/pull/1",
+                "submission_scope": "public_visitor",
+            },
+            deps,
+        )
+        assert result["failed"] is True
+        assert result["errors"][0]["code"] == "github_rate_limited"
+
+    # Cooldown deadline must remain EXACTLY the original 10-second deadline
+    active, current_deadline, _ = get_public_github_cooldown_state(now=now)
+    assert active is True
+    assert current_deadline == original_deadline
+
+    # Expires naturally after original deadline
+    expired, _, _ = get_public_github_cooldown_state(
+        now=original_deadline + timedelta(milliseconds=100)
+    )
+    assert expired is False
+
+
+@pytest.mark.asyncio
+async def test_restored_public_429_and_403_http_handlers() -> None:
+    # Public 429 sets cooldown and omits token advice
+    def handler_429(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            headers={"Retry-After": "90"},
+            json={"message": "You have exceeded a secondary rate limit."},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler_429),
+        base_url="https://api.github.com",
+    ) as http_client:
+        gh = GitHubClient(client=http_client, public_mode=True, retry_attempts=2)
+        with pytest.raises(AppError) as exc_info:
+            await gh.get_pull("octocat", "repo", 1)
+    assert exc_info.value.code == "github_rate_limited"
+    assert exc_info.value.status_code == 429
+    assert "GITHUB_TOKEN" not in exc_info.value.message
+    active, _, _ = get_public_github_cooldown_state()
+    assert active is True
+
+    # Genuine upstream response with longer wait CAN extend cooldown
+    clear_public_github_cooldown()
+    record_public_github_rate_limit(datetime.now(UTC) + timedelta(seconds=10))
+    _, before_reset, _ = get_public_github_cooldown_state()
+    assert before_reset is not None
+
+    def handler_403_primary(request: httpx.Request) -> httpx.Response:
+        reset_epoch = str(int((datetime.now(UTC) + timedelta(minutes=10)).timestamp()))
+        return httpx.Response(
+            403,
+            headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": reset_epoch},
+            json={"message": "API rate limit exceeded"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler_403_primary),
+        base_url="https://api.github.com",
+    ) as http_client:
+        gh = GitHubClient(client=http_client, public_mode=True, retry_attempts=0)
+        with pytest.raises(AppError):
+            await gh.get_pull("octocat", "repo", 1)
+    _, after_reset, _ = get_public_github_cooldown_state()
+    assert after_reset is not None and after_reset > before_reset
+
+    # Ordinary non-rate-limit 403 does NOT trigger cooldown
+    clear_public_github_cooldown()
+
+    def handler_403_perm(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            403,
+            headers={"x-ratelimit-remaining": "50"},
+            json={"message": "Resource not accessible by integration"},
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler_403_perm),
+        base_url="https://api.github.com",
+    ) as http_client:
+        gh = GitHubClient(client=http_client, public_mode=True, retry_attempts=0)
+        with pytest.raises(AppError) as exc_perm:
+            await gh.get_pull("octocat", "repo", 1)
+    assert exc_perm.value.code == "github_forbidden"
+    active, _, _ = get_public_github_cooldown_state()
+    assert active is False
+
+    # Admin rate limit preserves diagnostic and does NOT trigger public cooldown
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler_403_primary),
+        base_url="https://api.github.com",
+    ) as http_client:
+        gh_admin = GitHubClient(client=http_client, public_mode=False, retry_attempts=0)
+        with pytest.raises(AppError) as exc_admin:
+            await gh_admin.get_pull("octocat", "repo", 1)
+    assert exc_admin.value.code == "github_rate_limited"
+    assert "GITHUB_TOKEN" in exc_admin.value.message
+    active, _, _ = get_public_github_cooldown_state()
+    assert active is False
+
+
+def test_blank_public_token_uses_anonymous_mode() -> None:
+    cfg = Settings(
+        GITHUB_TOKEN=SecretStr("ghp_admin_secret_12345"),
+        PUBLIC_GITHUB_READ_TOKEN=SecretStr("   "),
+    )
+    deps = GraphDependencies(submission_scope="public_visitor", app_config=cfg)
+    pub_client = deps.get_github_client(public_only=True)
+    assert "Authorization" not in pub_client._client.headers

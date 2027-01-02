@@ -247,4 +247,35 @@ describe('Public GitHub reliability UI', () => {
     expect(notice.textContent).toContain('GITHUB_TOKEN');
     expect(notice.textContent).toContain('github_rate_limited');
   });
+
+  it('shows Analysis unavailable for failed recent reviews and preserves 0 findings for completed ones', async () => {
+    vi.spyOn(apiClient, 'listReviews').mockImplementation(async (params) => {
+      if (params?.scope === 'mine') {
+        return {
+          items: [
+            {
+              ...makeFailedReview({ id: 'rev-failed-mine', pr_title: 'Failed PR' }),
+              status: 'failed',
+              findings_summary: { critical: 0, high: 0, medium: 0, low: 0, total: 0 },
+            },
+            {
+              ...makeFailedReview({ id: 'rev-ok-mine', pr_title: 'Clean Completed PR' }),
+              status: 'completed',
+              error_code: null,
+              error_message: null,
+              findings_summary: { critical: 0, high: 0, medium: 0, low: 0, total: 0 },
+            },
+          ],
+          total: 2,
+          page: 1,
+          page_size: 5,
+        };
+      }
+      return { items: [], total: 0, page: 1, page_size: 10 };
+    });
+
+    renderWithCapabilities(<PublicWorkspace />, makeCapabilities());
+    expect(await screen.findByText('Analysis unavailable')).toBeInTheDocument();
+    expect(screen.getByText('0 findings')).toBeInTheDocument();
+  });
 });

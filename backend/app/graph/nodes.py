@@ -203,11 +203,25 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
                     if reset_at is not None
                     else "Please try again later."
                 )
-                raise AppError(
-                    code="github_rate_limited",
-                    message=f"GitHub is temporarily limiting requests. {hint}",
-                    status_code=429,
+                msg = f"GitHub is temporarily limiting requests. {hint}"
+                logger.info(
+                    "fetch_pr short-circuited for review %s due to active public "
+                    "GitHub cooldown (no outbound request made).",
+                    review_id,
                 )
+                # Return directly without raising into the AppError handler so a
+                # locally blocked job never resets or extends the active cooldown.
+                return {
+                    "failed": True,
+                    "errors": state.get("errors", [])
+                    + [
+                        {
+                            "code": "github_rate_limited",
+                            "message": msg,
+                            "stage": "fetch_pr",
+                        }
+                    ],
+                }
 
         parsed = parse_pr_url(state["pr_url"])
 

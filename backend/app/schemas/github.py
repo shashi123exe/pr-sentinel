@@ -38,7 +38,7 @@ class PRMetadata(BaseModel):
         if not isinstance(private_flag, bool):
             return None
 
-        has_visibility = "visibility" in repo and repo.get("visibility") is not None
+        has_visibility = "visibility" in repo
         if has_visibility:
             visibility = repo.get("visibility")
             if not isinstance(visibility, str):
