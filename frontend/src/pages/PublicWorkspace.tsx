@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import layersDarkSvg from '../assets/Layers-Dark.svg';
 import layersLightSvg from '../assets/Layers-Light.svg';
-import { apiClient } from '../api/client';
+import { apiClient, ApiClientError } from '../api/client';
+import { validateExampleDetails } from '../utils/exampleValidation';
 import { useCapabilities } from '../context/capabilitiesStore';
 import { useResolvedTheme } from '../hooks/useTheme';
 import type { CapabilitiesOut, FindingOut, ReviewFileOut, ReviewListItem } from '../types/api';
@@ -149,8 +150,10 @@ export const PublicWorkspace: React.FC = () => {
   const [isLoadingExample, setIsLoadingExample] = useState(true);
   const [isLoadingExampleDetails, setIsLoadingExampleDetails] = useState(false);
   const [exampleError, setExampleError] = useState<string | null>(null);
+  const [exampleDetailsError, setExampleDetailsError] = useState<string | null>(null);
   const [contractGapMessage, setContractGapMessage] = useState<string | null>(null);
   const [selectedFinding, setSelectedFinding] = useState<FindingOut | null>(null);
+  const lastLoadedExampleIdRef = useRef<string | null>(null);
 
   const loadGenerationRef = useRef(0);
 
@@ -159,6 +162,7 @@ export const PublicWorkspace: React.FC = () => {
     if (!silentStart) {
       setIsLoadingExample(true);
       setExampleError(null);
+      setExampleDetailsError(null);
       setContractGapMessage(null);
     }
 
@@ -198,9 +202,10 @@ export const PublicWorkspace: React.FC = () => {
         if (verifiedCompleted) {
           selectedExampleId = verifiedCompleted.id;
           setExampleReview(verifiedCompleted);
+          setExampleDetailsError(null);
           setIsLoadingExampleDetails(true);
           try {
-            const [filesPage, findingsPage] = await Promise.all([
+            const [filesResult, findingsResult] = await Promise.allSettled([
               apiClient.listReviewFiles(
                 verifiedCompleted.id,
                 { page: 1, page_size: 20 },
@@ -213,21 +218,64 @@ export const PublicWorkspace: React.FC = () => {
               ),
             ]);
             if (generation !== loadGenerationRef.current) return;
-            setExampleFiles(filesPage.items || []);
-            setExampleFindings(findingsPage.items || []);
-          } catch {
-            if (generation !== loadGenerationRef.current) return;
-            setExampleFiles([]);
-            setExampleFindings([]);
+
+            const rejections: unknown[] = [];
+            if (filesResult.status === 'rejected') rejections.push(filesResult.reason);
+            if (findingsResult.status === 'rejected') rejections.push(findingsResult.reason);
+
+            if (rejections.length > 0) {
+              const hasAuthOrGone = rejections.some(
+                (err) =>
+                  err instanceof ApiClientError &&
+                  (err.status === 401 || err.status === 403 || err.status === 404)
+              );
+              if (hasAuthOrGone || lastLoadedExampleIdRef.current !== verifiedCompleted.id) {
+                lastLoadedExampleIdRef.current = null;
+                setExampleFiles([]);
+                setExampleFindings([]);
+                setExampleDetailsError(
+                  'Example details are temporarily unavailable. Please retry or open the full review.'
+                );
+              } else {
+                // Both endpoints settled and every rejection was transient:
+                // keep last valid results for the same verified review ID.
+                setExampleDetailsError(
+                  'Showing previously loaded results. Refresh failed.'
+                );
+              }
+            } else if (
+              filesResult.status === 'fulfilled' &&
+              findingsResult.status === 'fulfilled'
+            ) {
+              const validated = validateExampleDetails(
+                verifiedCompleted,
+                filesResult.value,
+                findingsResult.value
+              );
+
+              if (validated.status === 'inconsistent') {
+                lastLoadedExampleIdRef.current = null;
+                setExampleFiles([]);
+                setExampleFindings([]);
+                setExampleDetailsError(validated.reason);
+              } else {
+                lastLoadedExampleIdRef.current = verifiedCompleted.id;
+                setExampleFiles(validated.files);
+                setExampleFindings(validated.findings);
+                setExampleDetailsError(null);
+              }
+            }
           } finally {
             if (generation === loadGenerationRef.current) {
               setIsLoadingExampleDetails(false);
             }
           }
         } else {
+          lastLoadedExampleIdRef.current = null;
           setExampleReview(null);
           setExampleFiles([]);
           setExampleFindings([]);
+          setExampleDetailsError(null);
         }
       }
 
@@ -486,6 +534,8 @@ export const PublicWorkspace: React.FC = () => {
           files={exampleFiles}
           findings={exampleFindings}
           isLoadingDetails={isLoadingExampleDetails}
+          detailsError={exampleDetailsError}
+          onRetryDetails={() => void loadWorkspaceData(false)}
           onInspectFinding={setSelectedFinding}
         />
       ) : (

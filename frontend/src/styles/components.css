@@ -3980,6 +3980,19 @@
   color: var(--ps-sub);
   text-decoration: none;
   transition: color 150ms ease;
+  white-space: nowrap;
+}
+
+.ps-tab-label-short {
+  display: none;
+}
+
+.ps-author-skeleton {
+  display: inline-block;
+  width: 68px;
+  height: 12px;
+  border-radius: 4px;
+  vertical-align: middle;
 }
 
 .ps-tab-link:hover {
@@ -4848,6 +4861,97 @@
   overflow-x: auto;
   white-space: pre-wrap;
   overflow-wrap: break-word;
+}
+
+.ps-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.9em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background-color: var(--ps-layer2);
+  border: 1px solid var(--ps-edge);
+  color: var(--ps-fg);
+  word-break: break-word;
+}
+
+.ps-suggestion-prose {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--ps-edge);
+  background-color: var(--ps-layer2);
+  color: var(--ps-fg);
+  font-size: 13.5px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.ps-drawer-suggestion-prose {
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+.ps-example-unavailable-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 8px;
+}
+
+.ps-stale-refresh-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--severity-high-border);
+  background-color: var(--severity-high-bg);
+  color: var(--ps-amber);
+  font-size: 12.5px;
+}
+
+.ps-stale-refresh-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ps-stale-retry-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+@media (max-width: 420px) {
+  .ps-tab-label-long {
+    display: none;
+  }
+
+  .ps-tab-label-short {
+    display: inline;
+  }
+
+  .ps-tabs-left {
+    gap: 16px;
+  }
+
+  .ps-diff-footer {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
 }
 
 .ps-suggestion-line {
