@@ -149,8 +149,10 @@ export const PublicWorkspace: React.FC = () => {
   const [isLoadingExample, setIsLoadingExample] = useState(true);
   const [isLoadingExampleDetails, setIsLoadingExampleDetails] = useState(false);
   const [exampleError, setExampleError] = useState<string | null>(null);
+  const [exampleDetailsError, setExampleDetailsError] = useState<string | null>(null);
   const [contractGapMessage, setContractGapMessage] = useState<string | null>(null);
   const [selectedFinding, setSelectedFinding] = useState<FindingOut | null>(null);
+  const lastLoadedExampleIdRef = useRef<string | null>(null);
 
   const loadGenerationRef = useRef(0);
 
@@ -159,6 +161,7 @@ export const PublicWorkspace: React.FC = () => {
     if (!silentStart) {
       setIsLoadingExample(true);
       setExampleError(null);
+      setExampleDetailsError(null);
       setContractGapMessage(null);
     }
 
@@ -198,6 +201,7 @@ export const PublicWorkspace: React.FC = () => {
         if (verifiedCompleted) {
           selectedExampleId = verifiedCompleted.id;
           setExampleReview(verifiedCompleted);
+          setExampleDetailsError(null);
           setIsLoadingExampleDetails(true);
           try {
             const [filesPage, findingsPage] = await Promise.all([
@@ -213,21 +217,44 @@ export const PublicWorkspace: React.FC = () => {
               ),
             ]);
             if (generation !== loadGenerationRef.current) return;
-            setExampleFiles(filesPage.items || []);
-            setExampleFindings(findingsPage.items || []);
+            const loadedFiles = filesPage.items || [];
+            const loadedFindings = findingsPage.items || [];
+            const expectedFindings = verifiedCompleted.findings_summary?.total ?? 0;
+
+            if (expectedFindings > 0 && loadedFindings.length === 0) {
+              // Inconsistent summary vs detail response: never imply zero findings
+              setExampleFiles(loadedFiles);
+              setExampleFindings([]);
+              setExampleDetailsError(
+                'Example findings could not be loaded cleanly. Open the review to view full details.'
+              );
+            } else {
+              lastLoadedExampleIdRef.current = verifiedCompleted.id;
+              setExampleFiles(loadedFiles);
+              setExampleFindings(loadedFindings);
+              setExampleDetailsError(null);
+            }
           } catch {
             if (generation !== loadGenerationRef.current) return;
-            setExampleFiles([]);
-            setExampleFindings([]);
+            // Preserve last valid details only if they belong to this same review
+            if (lastLoadedExampleIdRef.current !== verifiedCompleted.id) {
+              setExampleFiles([]);
+              setExampleFindings([]);
+            }
+            setExampleDetailsError(
+              'Example details are temporarily unavailable. Please retry or open the full review.'
+            );
           } finally {
             if (generation === loadGenerationRef.current) {
               setIsLoadingExampleDetails(false);
             }
           }
         } else {
+          lastLoadedExampleIdRef.current = null;
           setExampleReview(null);
           setExampleFiles([]);
           setExampleFindings([]);
+          setExampleDetailsError(null);
         }
       }
 
@@ -486,6 +513,8 @@ export const PublicWorkspace: React.FC = () => {
           files={exampleFiles}
           findings={exampleFindings}
           isLoadingDetails={isLoadingExampleDetails}
+          detailsError={exampleDetailsError}
+          onRetryDetails={() => void loadWorkspaceData(false)}
           onInspectFinding={setSelectedFinding}
         />
       ) : (

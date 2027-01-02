@@ -20,6 +20,10 @@ import {
   formatSeverityDisplay,
   formatToolDisplay,
 } from '../../utils/reviewWorkspace';
+import {
+  renderInlineCodeText,
+  stripLeadingRulePrefix,
+} from '../../utils/findingPresentation';
 
 interface DiffViewerProps {
   file: ReviewFileOut;
@@ -466,7 +470,9 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
                                   {finding.rule_id ? ` · ${finding.rule_id}` : ''}
                                 </span>
                                 <span className="ps-diff-inline-title">
-                                  {finding.title}
+                                  {renderInlineCodeText(
+                                    stripLeadingRulePrefix(finding.title, finding.rule_id)
+                                  )}
                                 </span>
                                 <span className="ps-diff-inline-action">
                                   <span>Inspect finding</span>
@@ -526,7 +532,11 @@ export const DiffViewer: React.FC<DiffViewerProps> = ({
                     <ArrowRight size={13} aria-hidden="true" />
                   </span>
                 </div>
-                <div className="ps-unmatched-card-title">{finding.title}</div>
+                <div className="ps-unmatched-card-title">
+                  {renderInlineCodeText(
+                    stripLeadingRulePrefix(finding.title, finding.rule_id)
+                  )}
+                </div>
                 <div className="ps-unmatched-card-reason">{reason}</div>
               </button>
             ))}

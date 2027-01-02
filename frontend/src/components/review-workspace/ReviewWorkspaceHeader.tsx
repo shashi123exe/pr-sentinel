@@ -190,7 +190,15 @@ export const ReviewWorkspaceHeader: React.FC<ReviewWorkspaceHeaderProps> = ({
             <div className="ps-review-meta-line">
               <span className="ps-meta-piece">
                 <User size={13} aria-hidden="true" />
-                <span>{review.pr_author || 'unknown'}</span>
+                {isProcessing &&
+                (!review.pr_author || review.pr_author.toLowerCase() === 'unknown') ? (
+                  <span
+                    className="skeleton ps-author-skeleton"
+                    aria-label="Loading author"
+                  />
+                ) : (
+                  <span>{review.pr_author || 'unknown'}</span>
+                )}
               </span>
               {review.base_sha && review.head_sha && (
                 <span
@@ -303,9 +311,13 @@ export const ReviewWorkspaceHeader: React.FC<ReviewWorkspaceHeaderProps> = ({
               to={`/reviews/${review.id}/files`}
               className={`ps-tab-item ps-tab-link ${activeTab === 'files' ? 'is-active' : ''}`}
               aria-current={activeTab === 'files' ? 'page' : undefined}
+              aria-label={`Files changed (${effectiveFilesCount})`}
             >
               <FileCode2 size={15} aria-hidden="true" />
-              <span>Files changed</span>
+              <span className="ps-tab-label-long">Files changed</span>
+              <span className="ps-tab-label-short" aria-hidden="true">
+                Files
+              </span>
               <span className="ps-tab-badge">{effectiveFilesCount}</span>
             </Link>
           </nav>

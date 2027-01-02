@@ -44,6 +44,10 @@ import {
   formatToolDisplay,
   isNonRoutineReviewWarning,
 } from '../utils/reviewWorkspace';
+import {
+  renderInlineCodeText,
+  stripLeadingRulePrefix,
+} from '../utils/findingPresentation';
 
 function formatVisitorErrorMessage(
   errorCode: string | null | undefined,
@@ -1209,7 +1213,11 @@ const ReviewDetailInner: React.FC<{ id?: string }> = ({ id }) => {
                                         aria-hidden="true"
                                       />
                                     </div>
-                                    <div className="ps-finding-row-title">{f.title}</div>
+                                    <div className="ps-finding-row-title">
+                                      {renderInlineCodeText(
+                                        stripLeadingRulePrefix(f.title, f.rule_id)
+                                      )}
+                                    </div>
                                     <div className="ps-finding-row-loc font-mono">
                                       <FileCode2 size={12} aria-hidden="true" />
                                       <span>

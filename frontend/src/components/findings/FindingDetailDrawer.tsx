@@ -22,6 +22,12 @@ import {
   formatSeverityDisplay,
   formatToolDisplay,
 } from '../../utils/reviewWorkspace';
+import {
+  getConciseRuleExplanation,
+  isCodeLikeSuggestion,
+  renderInlineCodeText,
+  stripLeadingRulePrefix,
+} from '../../utils/findingPresentation';
 import { ErrorBanner } from '../common/ErrorBanner';
 
 interface VerifiedLineNavigation {
@@ -190,6 +196,12 @@ const FindingDetailContent: React.FC<{
       ? `${finding.line_start}-${finding.line_end}`
       : `${finding.line_start}`;
 
+  const displayTitle = stripLeadingRulePrefix(finding.title, finding.rule_id);
+  const displayExplanation = getConciseRuleExplanation(finding);
+  const suggestionIsCode = finding.suggested_fix
+    ? isCodeLikeSuggestion(finding.suggested_fix)
+    : false;
+
   const sourceLabel = finding.source === 'ai' ? 'AI Review' : 'Static Analysis';
   const hasVerifiedTarget = Boolean(
     matchedFile && diffTarget.verified && diffTarget.lineNumber && diffTarget.side
@@ -253,7 +265,7 @@ const FindingDetailContent: React.FC<{
 
           <div className="ps-drawer-title-group">
             <h2 id="ps-drawer-title" className="ps-drawer-title">
-              {finding.title}
+              {renderInlineCodeText(displayTitle)}
             </h2>
             <p className="ps-drawer-subtitle">
               {formatCategoryDisplay(finding.category)} ·{' '}
@@ -261,10 +273,14 @@ const FindingDetailContent: React.FC<{
             </p>
           </div>
 
-          <section className="ps-drawer-section">
-            <h3 className="ps-drawer-section-label">Explanation</h3>
-            <p className="ps-drawer-explanation">{finding.explanation}</p>
-          </section>
+          {displayExplanation && (
+            <section className="ps-drawer-section">
+              <h3 className="ps-drawer-section-label">Explanation</h3>
+              <p className="ps-drawer-explanation">
+                {renderInlineCodeText(displayExplanation)}
+              </p>
+            </section>
+          )}
 
           <section className="ps-drawer-section">
             <div className="ps-drawer-code-card">
@@ -380,15 +396,21 @@ const FindingDetailContent: React.FC<{
                   </button>
                 </div>
 
-                <pre className="ps-drawer-code-pre">
-                  <code>
-                    {finding.suggested_fix.split('\n').map((line, idx) => (
-                      <span key={idx} className="ps-suggestion-line">
-                        {line}
-                      </span>
-                    ))}
-                  </code>
-                </pre>
+                {suggestionIsCode ? (
+                  <pre className="ps-drawer-code-pre">
+                    <code>
+                      {finding.suggested_fix.split('\n').map((line, idx) => (
+                        <span key={idx} className="ps-suggestion-line">
+                          {line}
+                        </span>
+                      ))}
+                    </code>
+                  </pre>
+                ) : (
+                  <p className="ps-suggestion-prose ps-drawer-suggestion-prose">
+                    {renderInlineCodeText(finding.suggested_fix)}
+                  </p>
+                )}
               </div>
             </section>
           )}

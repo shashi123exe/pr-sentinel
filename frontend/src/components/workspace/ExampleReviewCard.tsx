@@ -1,21 +1,30 @@
 import React, { useMemo } from 'react';
 import { Link } from 'react-router-dom';
 import {
+  AlertCircle,
   ArrowRight,
   CheckCircle2,
   Eye,
   FileCode2,
   GitPullRequest,
+  RefreshCw,
   ShieldCheck,
 } from 'lucide-react';
 import type { FindingOut, ReviewFileOut, ReviewListItem, Severity } from '../../types/api';
 import { buildDiffExcerpt, tokenizeCodeLine } from '../../utils/diffExcerpt';
+import {
+  getConciseRuleExplanation,
+  renderInlineCodeText,
+  stripLeadingRulePrefix,
+} from '../../utils/findingPresentation';
 
 interface ExampleReviewCardProps {
   review: ReviewListItem;
   files: ReviewFileOut[];
   findings: FindingOut[];
   isLoadingDetails: boolean;
+  detailsError?: string | null;
+  onRetryDetails?: () => void;
   onInspectFinding: (finding: FindingOut) => void;
 }
 
@@ -53,9 +62,24 @@ export const ExampleReviewCard: React.FC<ExampleReviewCardProps> = ({
   files,
   findings,
   isLoadingDetails,
+  detailsError = null,
+  onRetryDetails,
   onInspectFinding,
 }) => {
   const primaryFinding = useMemo(() => selectPrimaryFinding(findings), [findings]);
+  const summaryFindingsCount = review.findings_summary?.total ?? 0;
+  const hasInconsistentZero =
+    !isLoadingDetails &&
+    !detailsError &&
+    summaryFindingsCount > 0 &&
+    findings.length === 0;
+  const hasDetailsUnavailable = Boolean(detailsError) || hasInconsistentZero;
+  const primaryTitle = primaryFinding
+    ? stripLeadingRulePrefix(primaryFinding.title, primaryFinding.rule_id)
+    : '';
+  const primaryExplanation = primaryFinding
+    ? getConciseRuleExplanation(primaryFinding)
+    : '';
 
   const targetFile = useMemo(() => {
     if (!files || files.length === 0) return null;
@@ -205,6 +229,43 @@ export const ExampleReviewCard: React.FC<ExampleReviewCardProps> = ({
                 <div className="skeleton" style={{ height: '20px', width: '85%' }} />
                 <div className="skeleton" style={{ height: '42px', width: '100%' }} />
               </div>
+            ) : hasDetailsUnavailable && !primaryFinding ? (
+              <div
+                className="ps-finding-empty-outcome"
+                role="status"
+                data-testid="example-details-unavailable"
+              >
+                <div className="ps-finding-meta-row">
+                  <span className="ps-severity-chip is-medium">
+                    <AlertCircle size={13} aria-hidden="true" />
+                    <span>Unavailable</span>
+                  </span>
+                </div>
+                <h4 className="ps-finding-card-title">
+                  Example details temporarily unavailable
+                </h4>
+                <p className="ps-finding-card-desc">
+                  {detailsError ||
+                    'Could not load verified findings for this example right now.'}
+                </p>
+                <div className="ps-example-unavailable-actions">
+                  {onRetryDetails && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={onRetryDetails}
+                      data-testid="retry-example-details-btn"
+                    >
+                      <RefreshCw size={13} aria-hidden="true" />
+                      <span>Retry</span>
+                    </button>
+                  )}
+                  <Link to={`/reviews/${review.id}`} className="ps-inspect-finding-btn">
+                    <span>Open review</span>
+                    <ArrowRight size={15} aria-hidden="true" />
+                  </Link>
+                </div>
+              </div>
             ) : primaryFinding ? (
               <>
                 <div className="ps-finding-meta-row">
@@ -217,8 +278,14 @@ export const ExampleReviewCard: React.FC<ExampleReviewCardProps> = ({
                   </span>
                 </div>
 
-                <h4 className="ps-finding-card-title">{primaryFinding.title}</h4>
-                <p className="ps-finding-card-desc">{primaryFinding.explanation}</p>
+                <h4 className="ps-finding-card-title">
+                  {renderInlineCodeText(primaryTitle)}
+                </h4>
+                {primaryExplanation && (
+                  <p className="ps-finding-card-desc">
+                    {renderInlineCodeText(primaryExplanation)}
+                  </p>
+                )}
 
                 <button
                   type="button"

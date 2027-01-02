@@ -20,6 +20,12 @@ import {
   formatStatusDisplay,
   formatToolDisplay,
 } from '../../utils/reviewWorkspace';
+import {
+  getConciseRuleExplanation,
+  isCodeLikeSuggestion,
+  renderInlineCodeText,
+  stripLeadingRulePrefix,
+} from '../../utils/findingPresentation';
 
 interface FindingDetailPaneProps {
   finding: FindingOut | null;
@@ -102,6 +108,12 @@ export const FindingDetailPane: React.FC<FindingDetailPaneProps> = ({
       ? `${finding.line_start}-${finding.line_end}`
       : `${finding.line_start}`;
 
+  const displayTitle = stripLeadingRulePrefix(finding.title, finding.rule_id);
+  const displayExplanation = getConciseRuleExplanation(finding);
+  const suggestionIsCode = finding.suggested_fix
+    ? isCodeLikeSuggestion(finding.suggested_fix)
+    : false;
+
   const renderTokenizedLine = (line: string) => {
     if (!line) return ' ';
     return tokenizeCodeLine(line).map((tok, idx) =>
@@ -170,10 +182,14 @@ export const FindingDetailPane: React.FC<FindingDetailPaneProps> = ({
         tabIndex={isMobileDetailMode ? -1 : undefined}
         className="ps-detail-title"
       >
-        {finding.title}
+        {renderInlineCodeText(displayTitle)}
       </h2>
 
-      <p className="ps-detail-explanation">{finding.explanation}</p>
+      {displayExplanation && (
+        <p className="ps-detail-explanation">
+          {renderInlineCodeText(displayExplanation)}
+        </p>
+      )}
 
       <div className="ps-detail-code-card">
         <div className="ps-detail-code-header">
@@ -304,15 +320,21 @@ export const FindingDetailPane: React.FC<FindingDetailPaneProps> = ({
             </button>
           </div>
 
-          <pre className="ps-suggestion-code">
-            <code>
-              {finding.suggested_fix.split('\n').map((line, idx) => (
-                <span key={idx} className="ps-suggestion-line">
-                  {renderTokenizedLine(line)}
-                </span>
-              ))}
-            </code>
-          </pre>
+          {suggestionIsCode ? (
+            <pre className="ps-suggestion-code">
+              <code>
+                {finding.suggested_fix.split('\n').map((line, idx) => (
+                  <span key={idx} className="ps-suggestion-line">
+                    {renderTokenizedLine(line)}
+                  </span>
+                ))}
+              </code>
+            </pre>
+          ) : (
+            <p className="ps-suggestion-prose">
+              {renderInlineCodeText(finding.suggested_fix)}
+            </p>
+          )}
         </div>
       )}
 
