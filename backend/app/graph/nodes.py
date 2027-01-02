@@ -29,6 +29,9 @@ from app.schemas.github import ChangedFile, PRMetadata
 from app.services.dedupe import deduplicate_findings
 from app.services.file_filter import filter_and_process_files
 from app.services.github_client import GitHubClient
+from app.services.github_cooldown import (
+    record_public_github_rate_limit,
+)
 from app.services.persistence import save_review_results
 from app.services.url_parser import parse_pr_url
 from app.services.validation import FindingValidator
@@ -67,21 +70,28 @@ class GraphDependencies:
     def get_github_client(self, public_only: bool = False) -> GitHubClient:
         """Return configured or injected GitHub API client.
 
-        When public_only=True (or submission_scope == 'public_visitor'), never
-        uses server-side GITHUB_TOKEN credentials.
+        When public_only=True (or submission_scope == 'public_visitor'), uses only
+        the dedicated PUBLIC_GITHUB_READ_TOKEN if configured (never falls back to
+        admin GITHUB_TOKEN) and enables visitor-safe public error handling.
         """
         if self.github_client is not None:
             return self.github_client
         if self._managed_github_client is None:
             use_public_only = public_only or (self.submission_scope == "public_visitor")
+            cfg = self.get_app_config()
             if use_public_only:
+                public_token = cfg.PUBLIC_GITHUB_READ_TOKEN
                 self._managed_github_client = GitHubClient(
-                    token=None,
+                    token=public_token,
                     allow_env_token=False,
+                    public_mode=True,
                 )
             else:
-                token = self.get_app_config().GITHUB_TOKEN
-                self._managed_github_client = GitHubClient(token=token)
+                token = cfg.GITHUB_TOKEN
+                self._managed_github_client = GitHubClient(
+                    token=token,
+                    public_mode=False,
+                )
         return self._managed_github_client
 
     async def aclose(self) -> None:
@@ -178,9 +188,17 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
             )
 
         gh_client = deps.get_github_client(public_only=is_public)
-        snapshot = await gh_client.fetch_pr_snapshot(parsed, effective_settings)
+        try:
+            snapshot = await gh_client.fetch_pr_snapshot(
+                parsed,
+                effective_settings,
+                require_public=is_public,
+            )
+        except TypeError:
+            # Backward compatibility with test doubles accepting 2 args
+            snapshot = await gh_client.fetch_pr_snapshot(parsed, effective_settings)
 
-        if is_public and snapshot.metadata.is_private:
+        if is_public and snapshot.metadata.is_private is not False:
             raise AppError(
                 code="private_repo_not_allowed",
                 message=(
@@ -218,6 +236,15 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
         }
 
     except AppError as exc:
+        if is_public and exc.code == "github_rate_limited":
+            reset_iso = (exc.headers or {}).get("X-RateLimit-Reset-At")
+            reset_dt: datetime | None = None
+            if reset_iso:
+                try:
+                    reset_dt = datetime.fromisoformat(reset_iso)
+                except ValueError:
+                    reset_dt = None
+            record_public_github_rate_limit(reset_dt)
         logger.error(
             "fetch_pr node failed for review %s [%s]: %s",
             review_id,

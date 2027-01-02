@@ -55,6 +55,10 @@ from app.schemas.review import (
     ReviewOut,
     ReviewPublicationUpdate,
 )
+from app.services.github_cooldown import (
+    format_utc_reset,
+    get_public_github_cooldown_state,
+)
 from app.services.review_runner import run_review
 from app.services.url_parser import parse_pr_url
 
@@ -114,6 +118,23 @@ def create_review(
             ),
             status_code=http_status.HTTP_403_FORBIDDEN,
         )
+
+    # Reject new public submissions during an active GitHub rate-limit cooldown
+    # BEFORE parsing/inserting any usage event or consuming visitor quota.
+    if is_public_visitor:
+        cooldown_active, reset_at, retry_secs = get_public_github_cooldown_state()
+        if cooldown_active:
+            reset_hint = (
+                f"Please try again after {format_utc_reset(reset_at)}."
+                if reset_at is not None
+                else "Please try again later."
+            )
+            raise AppError(
+                code="github_rate_limited",
+                message=f"GitHub is temporarily limiting requests. {reset_hint}",
+                status_code=http_status.HTTP_429_TOO_MANY_REQUESTS,
+                headers={"Retry-After": str(retry_secs)},
+            )
 
     # 1. Strictly validate and parse GitHub Pull Request URL
     parsed_pr = parse_pr_url(review_in.pr_url)

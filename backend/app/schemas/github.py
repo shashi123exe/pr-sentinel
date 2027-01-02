@@ -22,9 +22,11 @@ class PRMetadata(BaseModel):
     changed_files: int = Field(default=0, ge=0, description="Count of changed files")
     html_url: str = Field(..., description="GitHub HTML web URL for the PR")
     merged: bool = Field(default=False, description="Whether the PR is merged")
-    is_private: bool = Field(
+    is_private: bool | None = Field(
         default=False,
-        description="Whether the target repository is marked private by GitHub",
+        description=(
+            "True if private, False if explicitly verified public, None if unverified"
+        ),
     )
 
     @classmethod
@@ -36,11 +38,16 @@ class PRMetadata(BaseModel):
         base_repo = base_info.get("repo") or {}
         head_repo = head_info.get("repo") or {}
 
-        # Determine merged status and repository visibility
+        # Determine merged status and explicit repository visibility
         is_merged = bool(data.get("merged", False))
-        is_private = bool(base_repo.get("private", False)) or bool(
-            head_repo.get("private", False)
-        )
+        base_private = base_repo.get("private") if isinstance(base_repo, dict) else None
+        head_private = head_repo.get("private") if isinstance(head_repo, dict) else None
+        if base_private is True or head_private is True:
+            is_private: bool | None = True
+        elif base_private is False and (not head_repo or head_private is False):
+            is_private = False
+        else:
+            is_private = None
 
         return cls(
             title=data.get("title", ""),

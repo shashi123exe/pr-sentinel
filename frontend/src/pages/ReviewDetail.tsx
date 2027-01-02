@@ -45,6 +45,41 @@ import {
   isNonRoutineReviewWarning,
 } from '../utils/reviewWorkspace';
 
+function formatVisitorErrorMessage(
+  errorCode: string | null | undefined,
+  rawMessage: string | null | undefined,
+  isAdmin: boolean
+): string {
+  const fallback = 'An unexpected error occurred during review processing.';
+  if (!rawMessage || !rawMessage.trim()) return fallback;
+  if (isAdmin) return rawMessage;
+
+  const msg = rawMessage.trim();
+  const mentionsTokenOrEnv = /GITHUB_TOKEN|environment|Configure a valid/i.test(msg);
+
+  if (errorCode === 'github_rate_limited') {
+    const match = msg.match(/(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?\s*UTC)/i);
+    if (match) {
+      const normalizedIso = match[1].replace(/\s*UTC$/i, 'Z').replace(' ', 'T');
+      const parsedMs = Date.parse(normalizedIso);
+      if (Number.isFinite(parsedMs)) {
+        const localTime = new Date(parsedMs).toLocaleTimeString([], {
+          hour: 'numeric',
+          minute: '2-digit',
+        });
+        return `GitHub is temporarily limiting requests. Please try again after ${localTime}.`;
+      }
+    }
+    return 'GitHub is temporarily limiting requests. Please try again later.';
+  }
+
+  if (mentionsTokenOrEnv || errorCode === 'github_auth_failed') {
+    return 'GitHub is temporarily unavailable. Please try again later.';
+  }
+
+  return msg;
+}
+
 const DEFAULT_FILTERS: FindingFilterDraft = {
   severities: [],
   category: '',
@@ -821,22 +856,34 @@ const ReviewDetailInner: React.FC<{ id?: string }> = ({ id }) => {
                   : 'failed-review-notice'
               }
             >
-              <AlertTriangle size={17} aria-hidden="true" />
-              <div className="ps-review-notice-copy">
-                <strong>
-                  {isPreAnalysisFailure
-                    ? 'Review failed before analysis'
-                    : 'Review did not complete all stages.'}
-                </strong>{' '}
-                <span>
-                  {review.error_message ||
-                    'An unexpected error occurred during review processing.'}
-                  {review.error_code ? ` (${review.error_code})` : ''}
-                </span>
+              <div className="ps-review-notice-body">
+                <AlertTriangle
+                  size={17}
+                  className="ps-review-notice-icon"
+                  aria-hidden="true"
+                />
+                <div className="ps-review-notice-copy">
+                  <strong>
+                    {isPreAnalysisFailure
+                      ? 'Review failed before analysis'
+                      : 'Review did not complete all stages.'}
+                  </strong>
+                  <span>
+                    {formatVisitorErrorMessage(
+                      review.error_code,
+                      review.error_message,
+                      isAdmin
+                    )}
+                    {review.error_code ? ` (${review.error_code})` : ''}
+                  </span>
+                  <span className="ps-review-notice-hint">
+                    Refreshing reloads the saved status and does not rerun this review.
+                  </span>
+                </div>
               </div>
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
+                className="btn btn-secondary btn-sm ps-review-notice-action"
                 onClick={handleManualRefresh}
                 data-testid="refresh-status-btn"
               >

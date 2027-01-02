@@ -27,7 +27,14 @@ class Settings(BaseSettings):
     # Authentication & Integrations
     GITHUB_TOKEN: SecretStr | None = Field(
         default=None,
-        description="GitHub personal access token for API requests",
+        description="GitHub personal access token for admin/private API requests",
+    )
+    PUBLIC_GITHUB_READ_TOKEN: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional dedicated fine-grained read-only GitHub token for public "
+            "repository PR fetches only (never falls back to GITHUB_TOKEN)"
+        ),
     )
     GEMINI_API_KEY: SecretStr | None = Field(
         default=None,

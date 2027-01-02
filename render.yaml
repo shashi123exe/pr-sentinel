@@ -96,8 +96,13 @@ services:
       - key: PUBLIC_SESSION_SECRET
         generateValue: true
 
-      # Optional integrations (leave blank for static-only public demo)
+      # Optional integrations
+      # GITHUB_TOKEN: admin/private mode only (never used for public visitor fetches)
       - key: GITHUB_TOKEN
+        sync: false
+      # PUBLIC_GITHUB_READ_TOKEN: optional fine-grained read-only token scoped to
+      # Public Repositories (read-only) to avoid shared Render IP rate limits.
+      - key: PUBLIC_GITHUB_READ_TOKEN
         sync: false
       - key: GEMINI_API_KEY
         sync: false
