@@ -13,30 +13,30 @@ bandit -r app -q
 pytest -q
 ```
 
-PostgreSQL-specific integration tests skip automatically when `TEST_DATABASE_URL` is unset locally; they run without skipping in GitHub Actions against a real PostgreSQL container.
+PostgreSQL-specific integration tests skip automatically when `TEST_DATABASE_URL` is unset locally; they run against a live PostgreSQL 16 container in GitHub Actions.
 
 ## Frontend Checks
 
 Run from `frontend/`:
 
 ```bash
+npm ci
 npm run lint
 npm run build
 npm test -- --run
+npm audit --omit=dev
 ```
 
 ## GitHub Actions CI
 
-Defined in `.github/workflows/ci.yml`. Every push and pull request executes four jobs:
+Defined in `.github/workflows/ci.yml`, triggered on `push` and `pull_request` targeting **`main`** (read-only `contents: read` permissions):
 
-1. **Frontend Tests, Lint & Build** — Runs Oxlint, TypeScript + Vite production build, Vitest, and `npm audit`.
-2. **Backend Tests & Security Checks** — Runs Ruff format/lint checks, Bandit static security scanning, and Pytest with coverage.
-3. **PostgreSQL Integration Verification** — Starts a PostgreSQL service container and executes integration and migration tests.
-4. **Docker Build & Compose Validation** — Validates Compose config, builds `Dockerfile.render`, checks container contents, and verifies startup health checks.
+1. **Backend Tests & Security Checks** — Installs isolated `backend/tools/eslint` deps (`npm ci`) and Python dev deps, then runs Ruff format check, Ruff lint, Bandit scan, and Pytest with coverage.
+2. **Frontend Tests, Lint & Build** — Runs `npm ci`, Oxlint, TypeScript + Vite production build, Vitest, and `npm audit --omit=dev`.
+3. **PostgreSQL Integration Verification** — Starts a disposable `postgres:16-alpine` service container and executes integration and migration tests with `REQUIRE_PRODUCTION_SAFEGUARDS=true`.
+4. **Docker Build & Compose Validation** *(depends on jobs 1–3 via `needs: [backend, frontend, postgres]`)* — Runs `docker compose config`, builds Compose images, builds `Dockerfile.render`, validates container contents, checks safeguard rejection of missing PostgreSQL, and runs a startup health check against a disposable PostgreSQL container.
 
-## Manual Diff & Secret Hygiene
-
-Before opening a pull request:
+## Local Hygiene Before Opening a PR
 
 ```bash
 git diff --check

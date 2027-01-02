@@ -1,24 +1,26 @@
 # Local Development Guide
 
-This guide covers running PR Sentinel locally using SQLite (default for development) or Docker Compose.
+PR Sentinel supports three environments:
+
+1. **Local Python + Node (SQLite)** — fastest for everyday development.
+2. **Docker Compose** — tests the multi-container backend + Nginx frontend stack locally.
+3. **Production (Render + Neon PostgreSQL)** — covered in [PUBLIC_DEPLOYMENT.md](PUBLIC_DEPLOYMENT.md).
 
 ## Prerequisites
 
 - Python 3.12+
 - Node.js 22+ and npm
 - Git
-- Docker (optional, for containerized runs)
+- Docker (optional, for Compose)
 
-## 1. Clone the Repository
+## 1. Local Python + Node Setup
 
 ```bash
 git clone https://github.com/shashi123exe/pr-sentinel.git
 cd pr-sentinel
 ```
 
-## 2. Backend Setup
-
-Create a virtual environment, install development dependencies, and configure your local environment file:
+### Backend (`backend/`)
 
 ```bash
 cd backend
@@ -30,56 +32,71 @@ Activate the virtual environment:
 - **Windows (PowerShell):** `.\.venv\Scripts\Activate.ps1`
 - **macOS / Linux:** `source .venv/bin/activate`
 
-Install dependencies and copy the environment template:
+Install dependencies:
 
 ```bash
 pip install --upgrade pip
 pip install -r requirements-dev.txt
-cp ../.env.example .env
 ```
 
-Start the FastAPI development server:
+Create `backend/.env` for local development. Note that `.env.example` contains Docker-oriented defaults (`sqlite:////app/data/pr_sentinel.db` and port `8080`), so use these local values instead:
+
+```env
+DATABASE_URL=sqlite:///./pr_sentinel.db
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
+LOG_LEVEL=INFO
+```
+
+Start the FastAPI backend on port `8000`:
 
 ```bash
 uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
-API health check: `http://127.0.0.1:8000/api/health`
+Verify health: `http://127.0.0.1:8000/api/health`
 
-## 3. Frontend Setup
+### Frontend (`frontend/`)
 
-In a second terminal:
+In a separate terminal:
 
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Open `http://127.0.0.1:5173` in your browser. The Vite dev server proxies `/api` requests to the backend on port `8000`.
+Open `http://127.0.0.1:5173`. The Vite dev server proxies `/api` requests to `http://127.0.0.1:8000`.
 
-## 4. Environment Configuration
+### Optional Backend ESLint Tooling
 
-Copy `.env.example` rather than committing real credentials. Key variables:
+For local JavaScript/TypeScript static analysis:
+
+```bash
+cd backend/tools/eslint
+npm ci
+```
+
+## 2. Optional Environment Variables
 
 | Variable | Purpose | Local Default |
 | :--- | :--- | :--- |
-| `DATABASE_URL` | SQLAlchemy database URL | `sqlite:///./pr_sentinel.db` |
-| `PUBLIC_DEMO_MODE` | Enable anonymous public demo mode | `false` (private mode) |
+| `PUBLIC_DEMO_MODE` | Enable anonymous public demo mode | `false` |
 | `PUBLIC_SUBMISSIONS_ENABLED` | Allow unauthenticated PR submissions in demo mode | `true` |
 | `PUBLIC_AI_ENABLED` | Enable Gemini AI for public visitor reviews | `false` |
-| `GITHUB_TOKEN` | Optional token for private/admin API requests | Empty |
+| `GITHUB_TOKEN` | Optional token for private/admin GitHub requests | Empty |
 | `PUBLIC_GITHUB_READ_TOKEN` | Optional distinct read-only token for public repo fetches | Empty |
 | `APP_ACCESS_TOKEN` | Optional shared token for admin/private access | Empty |
 | `GEMINI_API_KEY` | Optional Google Gemini key (unused when AI is disabled) | Empty |
 
-`GITHUB_TOKEN` and `PUBLIC_GITHUB_READ_TOKEN` must be distinct values when both are set.
+When both `GITHUB_TOKEN` and `PUBLIC_GITHUB_READ_TOKEN` are set, they must be distinct values.
 
-## 5. Docker Compose
+## 3. Docker Compose Development
+
+`docker-compose.yml` reads optional variables from `./backend/.env`, sets `DATABASE_URL=sqlite:////app/data/pr_sentinel.db` inside a persistent volume, runs the backend internally on port `8000`, and publishes the Nginx frontend on port **`8080`**:
 
 ```bash
 docker compose build
 docker compose up -d
 ```
 
-The unified application is served on `http://localhost:8080`.
+Open `http://localhost:8080`. Stop with `docker compose down`.
