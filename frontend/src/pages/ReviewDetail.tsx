@@ -55,15 +55,22 @@ function formatVisitorErrorMessage(
   if (isAdmin) return rawMessage;
 
   const msg = rawMessage.trim();
-  const mentionsTokenOrEnv = /GITHUB_TOKEN|environment|Configure a valid/i.test(msg);
+  const mentionsTokenOrEnv =
+    /GITHUB_TOKEN|PUBLIC_GITHUB_READ_TOKEN|environment|Configure a valid/i.test(msg);
 
   if (errorCode === 'github_rate_limited') {
     const match = msg.match(/(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?\s*UTC)/i);
     if (match) {
       const normalizedIso = match[1].replace(/\s*UTC$/i, 'Z').replace(' ', 'T');
       const parsedMs = Date.parse(normalizedIso);
-      if (Number.isFinite(parsedMs)) {
-        const localTime = new Date(parsedMs).toLocaleTimeString([], {
+      // Never advise retrying after a timestamp that has already passed
+      if (Number.isFinite(parsedMs) && parsedMs > Date.now()) {
+        const rounded = new Date(parsedMs);
+        if (rounded.getSeconds() > 0 || rounded.getMilliseconds() > 0) {
+          rounded.setSeconds(0, 0);
+          rounded.setMinutes(rounded.getMinutes() + 1);
+        }
+        const localTime = rounded.toLocaleTimeString([], {
           hour: 'numeric',
           minute: '2-digit',
         });
@@ -121,8 +128,13 @@ const ReviewDetailInner: React.FC<{ id?: string }> = ({ id }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const isNarrow = useNarrowSplitBreakpoint();
 
-  const { hasProvider, isLoadingCapabilities, isPublicDemoMode, isAdmin } =
-    useCapabilities();
+  const {
+    hasProvider,
+    capabilities,
+    isLoadingCapabilities,
+    isPublicDemoMode,
+    isAdmin,
+  } = useCapabilities();
 
   const [review, setReview] = useState<ReviewOut | null>(null);
   const [findings, setFindings] = useState<FindingOut[]>([]);
@@ -874,21 +886,34 @@ const ReviewDetailInner: React.FC<{ id?: string }> = ({ id }) => {
                       review.error_message,
                       isAdmin
                     )}
-                    {review.error_code ? ` (${review.error_code})` : ''}
+                    {isAdmin && review.error_code ? ` (${review.error_code})` : ''}
                   </span>
                   <span className="ps-review-notice-hint">
                     Refreshing reloads the saved status and does not rerun this review.
                   </span>
                 </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm ps-review-notice-action"
-                onClick={handleManualRefresh}
-                data-testid="refresh-status-btn"
-              >
-                Refresh status
-              </button>
+              <div className="ps-review-notice-actions">
+                {!isAdmin &&
+                  (!hasProvider ||
+                    capabilities?.public_submissions_available !== false) && (
+                    <Link
+                      to="/"
+                      className="btn btn-primary btn-sm ps-review-notice-action"
+                      data-testid="submit-another-review-link"
+                    >
+                      New review
+                    </Link>
+                  )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm ps-review-notice-action"
+                  onClick={handleManualRefresh}
+                  data-testid="refresh-status-btn"
+                >
+                  Refresh status
+                </button>
+              </div>
             </div>
           )}
 

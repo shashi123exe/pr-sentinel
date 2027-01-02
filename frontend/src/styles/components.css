@@ -4146,6 +4146,13 @@
   opacity: 0.85;
 }
 
+.ps-review-notice-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
 .ps-review-notice-action {
   flex: 0 0 auto;
   white-space: nowrap;
@@ -4155,6 +4162,12 @@
   .ps-review-notice {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .ps-review-notice-actions {
+    flex-direction: column;
+    align-items: stretch;
+    width: 100%;
   }
 
   .ps-review-notice-action {

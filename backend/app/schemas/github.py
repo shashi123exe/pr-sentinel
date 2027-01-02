@@ -23,11 +23,35 @@ class PRMetadata(BaseModel):
     html_url: str = Field(..., description="GitHub HTML web URL for the PR")
     merged: bool = Field(default=False, description="Whether the PR is merged")
     is_private: bool | None = Field(
-        default=False,
+        default=None,
         description=(
             "True if private, False if explicitly verified public, None if unverified"
         ),
     )
+
+    @classmethod
+    def _classify_repo_visibility(cls, repo: Any) -> bool | None:
+        """Classify a repo object: False=public, True=private, None=ambiguous."""
+        if not isinstance(repo, dict) or not repo:
+            return None
+        private_flag = repo.get("private")
+        if not isinstance(private_flag, bool):
+            return None
+
+        has_visibility = "visibility" in repo and repo.get("visibility") is not None
+        if has_visibility:
+            visibility = repo.get("visibility")
+            if not isinstance(visibility, str):
+                return None
+            # Reject contradictory metadata (e.g. private=False, visibility=internal)
+            if private_flag is False and visibility != "public":
+                return None
+            if private_flag is True and visibility == "public":
+                return None
+            if visibility not in {"public", "private", "internal"}:
+                return None
+
+        return private_flag
 
     @classmethod
     def from_github_api(cls, data: dict[str, Any]) -> "PRMetadata":
@@ -35,17 +59,20 @@ class PRMetadata(BaseModel):
         user_info = data.get("user") or {}
         base_info = data.get("base") or {}
         head_info = data.get("head") or {}
-        base_repo = base_info.get("repo") or {}
-        head_repo = head_info.get("repo") or {}
+        base_repo = base_info.get("repo") if isinstance(base_info, dict) else None
+        head_repo = head_info.get("repo") if isinstance(head_info, dict) else None
 
-        # Determine merged status and explicit repository visibility
+        # Require unambiguous explicit visibility on BOTH base and head repositories
         is_merged = bool(data.get("merged", False))
-        base_private = base_repo.get("private") if isinstance(base_repo, dict) else None
-        head_private = head_repo.get("private") if isinstance(head_repo, dict) else None
-        if base_private is True or head_private is True:
-            is_private: bool | None = True
-        elif base_private is False and (not head_repo or head_private is False):
-            is_private = False
+        base_vis = cls._classify_repo_visibility(base_repo)
+        head_vis = cls._classify_repo_visibility(head_repo)
+
+        if base_vis is False and head_vis is False:
+            is_private: bool | None = False
+        elif base_vis is None or head_vis is None:
+            is_private = None
+        elif base_vis is True or head_vis is True:
+            is_private = True
         else:
             is_private = None
 

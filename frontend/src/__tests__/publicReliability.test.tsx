@@ -1,7 +1,8 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { describe, expect, it, vi } from 'vitest';
-import { CapabilitiesContext } from '../context/capabilitiesStore';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CapabilitiesProvider } from '../context/CapabilitiesContext';
+import { CapabilitiesContext, useCapabilities } from '../context/capabilitiesStore';
 import type { CapabilitiesOut, ReviewOut } from '../types/api';
 import { PublicWorkspace } from '../pages/PublicWorkspace';
 import { ReviewDetail } from '../pages/ReviewDetail';
@@ -39,7 +40,7 @@ function makeCapabilities(overrides: Partial<CapabilitiesOut> = {}): Capabilitie
   };
 }
 
-function makeFailedReview(): ReviewOut {
+function makeFailedReview(overrides: Partial<ReviewOut> = {}): ReviewOut {
   return {
     id: 'rev-rate-limited',
     pr_url: 'https://github.com/shashi123exe/pr-sentinel-demo/pull/1',
@@ -55,7 +56,7 @@ function makeFailedReview(): ReviewOut {
     progress_percent: 10,
     error_code: 'github_rate_limited',
     error_message:
-      'GitHub API rate limit exceeded. Resets at 2027-01-02 08:35:14 UTC. Configure a valid GITHUB_TOKEN in your environment to increase rate limits.',
+      'GitHub API rate limit exceeded. Resets at 2020-01-01 00:00:00 UTC. Configure a valid GITHUB_TOKEN in your environment to increase rate limits.',
     files_changed: 0,
     additions: 0,
     deletions: 0,
@@ -68,6 +69,7 @@ function makeFailedReview(): ReviewOut {
     dropped_findings_count: 0,
     created_at: '2027-01-02T07:50:00Z',
     completed_at: '2027-01-02T07:50:02Z',
+    ...overrides,
   };
 }
 
@@ -92,6 +94,20 @@ function renderWithCapabilities(
     </CapabilitiesContext.Provider>
   );
 }
+
+const CooldownProbe: React.FC = () => {
+  const { capabilities } = useCapabilities();
+  return (
+    <div data-testid="probe">
+      {capabilities?.public_github_rate_limited ? 'COOLDOWN' : 'READY'}
+    </div>
+  );
+};
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
 
 describe('Public GitHub reliability UI', () => {
   it('shows cooldown notice and avoids contradictory empty-state copy', async () => {
@@ -123,7 +139,52 @@ describe('Public GitHub reliability UI', () => {
     expect(document.body.textContent).not.toContain('GITHUB_TOKEN');
   });
 
-  it('sanitizes legacy GITHUB_TOKEN error message for public visitors', async () => {
+  it('automatically recovers from cooldown after deadline using fake timers', async () => {
+    vi.useFakeTimers();
+    const start = new Date('2027-01-02T10:00:00Z');
+    vi.setSystemTime(start);
+
+    const resetIso = new Date(start.getTime() + 10_000).toISOString();
+    const getCapsSpy = vi
+      .spyOn(apiClient, 'getCapabilities')
+      .mockResolvedValueOnce(
+        makeCapabilities({
+          public_submissions_available: false,
+          public_github_rate_limited: true,
+          public_github_retry_after_seconds: 10,
+          public_github_reset_at: resetIso,
+        })
+      )
+      .mockResolvedValueOnce(
+        makeCapabilities({
+          public_submissions_available: true,
+          public_github_rate_limited: false,
+          public_github_retry_after_seconds: null,
+          public_github_reset_at: null,
+        })
+      );
+
+    render(
+      <CapabilitiesProvider>
+        <CooldownProbe />
+      </CapabilitiesProvider>
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByTestId('probe')).toHaveTextContent('COOLDOWN');
+    expect(getCapsSpy).toHaveBeenCalledTimes(1);
+
+    // Advance just past the 10s deadline + 250ms buffer
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+    expect(getCapsSpy).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('probe')).toHaveTextContent('READY');
+  });
+
+  it('sanitizes legacy errors, hides raw codes, and avoids past retry times for visitors', async () => {
     vi.spyOn(apiClient, 'getReview').mockResolvedValue(makeFailedReview());
     vi.spyOn(apiClient, 'listReviewFindings').mockResolvedValue({
       items: [],
@@ -148,13 +209,17 @@ describe('Public GitHub reliability UI', () => {
     );
 
     const notice = await screen.findByTestId('failed-preanalysis-notice');
-    expect(notice.textContent).toContain('GitHub is temporarily limiting requests');
+    expect(notice.textContent).toContain(
+      'GitHub is temporarily limiting requests. Please try again later.'
+    );
     expect(notice.textContent).not.toContain('GITHUB_TOKEN');
+    expect(notice.textContent).not.toContain('github_rate_limited');
     expect(notice.textContent).toContain('does not rerun this review');
     expect(screen.getByTestId('refresh-status-btn')).toHaveTextContent('Refresh status');
+    expect(screen.getByTestId('submit-another-review-link')).toHaveAttribute('href', '/');
   });
 
-  it('preserves operator diagnostics for authenticated admins', async () => {
+  it('preserves operator diagnostics and error codes for authenticated admins', async () => {
     vi.spyOn(apiClient, 'getReview').mockResolvedValue(makeFailedReview());
     vi.spyOn(apiClient, 'listReviewFindings').mockResolvedValue({
       items: [],
@@ -180,5 +245,6 @@ describe('Public GitHub reliability UI', () => {
 
     const notice = await screen.findByTestId('failed-preanalysis-notice');
     expect(notice.textContent).toContain('GITHUB_TOKEN');
+    expect(notice.textContent).toContain('github_rate_limited');
   });
 });

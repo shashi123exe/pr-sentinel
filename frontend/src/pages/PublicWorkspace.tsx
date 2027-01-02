@@ -26,7 +26,13 @@ function formatLocalResetTime(iso: string | null | undefined): string | null {
   const parsedMs = Date.parse(iso);
   if (!Number.isFinite(parsedMs) || parsedMs <= Date.now()) return null;
   try {
-    return new Date(parsedMs).toLocaleTimeString([], {
+    // Round up to the next whole minute so displayed time is never early
+    const rounded = new Date(parsedMs);
+    if (rounded.getSeconds() > 0 || rounded.getMilliseconds() > 0) {
+      rounded.setSeconds(0, 0);
+      rounded.setMinutes(rounded.getMinutes() + 1);
+    }
+    return rounded.toLocaleTimeString([], {
       hour: 'numeric',
       minute: '2-digit',
     });

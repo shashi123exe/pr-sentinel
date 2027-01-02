@@ -17,6 +17,7 @@ from app.errors import AppError
 from app.schemas.github import ChangedFile, PRMetadata, PRSnapshot
 from app.services.github_cooldown import (
     DEFAULT_COOLDOWN_SECONDS,
+    compute_retry_after_seconds,
     format_utc_reset,
     parse_rate_limit_reset,
     record_public_github_rate_limit,
@@ -217,9 +218,11 @@ class GitHubClient:
         now = datetime.datetime.now(datetime.UTC)
         retry_after_header = response.headers.get("retry-after")
         reset_header = response.headers.get("x-ratelimit-reset")
+        remaining_header = response.headers.get("x-ratelimit-remaining")
         parsed_reset = parse_rate_limit_reset(
             retry_after_header,
             reset_header,
+            remaining_header=remaining_header,
             now=now,
         )
 
@@ -228,7 +231,9 @@ class GitHubClient:
                 parsed_reset,
                 now=now,
             )
-            retry_seconds = max(1, int((effective_reset - now).total_seconds()))
+            retry_seconds = max(
+                1, compute_retry_after_seconds(effective_reset, now=now)
+            )
             if parsed_reset is not None:
                 message = (
                     "GitHub is temporarily limiting requests. "
@@ -251,7 +256,7 @@ class GitHubClient:
         reset_msg = ""
         headers: dict[str, str] = {}
         if parsed_reset is not None:
-            retry_seconds = max(1, int((parsed_reset - now).total_seconds()))
+            retry_seconds = max(1, compute_retry_after_seconds(parsed_reset, now=now))
             headers["Retry-After"] = str(retry_seconds)
             headers["X-RateLimit-Reset-At"] = parsed_reset.isoformat()
             reset_msg = f" Resets at {format_utc_reset(parsed_reset)}."
