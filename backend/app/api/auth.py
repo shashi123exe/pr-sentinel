@@ -18,6 +18,7 @@ from app.db.models import PublicUsageEvent, Review, ReviewStatus
 from app.db.session import get_db
 from app.errors import AppError
 from app.rate_limit import limiter
+from app.services.github_cooldown import get_public_github_cooldown_state
 
 VISITOR_COOKIE_NAME = "pr_sentinel_visitor"
 VISITOR_COOKIE_MAX_AGE_SECONDS = 30 * 24 * 3600  # 30 days
@@ -66,6 +67,9 @@ class CapabilitiesOut(BaseModel):
     allowed_ai_models: list[str]
     authenticated_admin: bool
     admin_auth_configured: bool
+    public_github_rate_limited: bool = False
+    public_github_retry_after_seconds: int | None = None
+    public_github_reset_at: datetime | None = None
     limits: PublicLimitsOut
 
 
@@ -424,6 +428,7 @@ def get_capabilities(
         settings.GEMINI_API_KEY and settings.GEMINI_API_KEY.get_secret_value().strip()
     )
     allowed_models = settings.public_allowed_ai_models_list
+    gh_cooldown_active, gh_reset_at, gh_retry_after = get_public_github_cooldown_state()
 
     if not settings.PUBLIC_DEMO_MODE:
         ai_available = has_gemini_key and bool(
@@ -445,7 +450,8 @@ def get_capabilities(
         submissions_available = settings.PUBLIC_SUBMISSIONS_ENABLED and (
             admin_auth
             or (
-                (global_remaining is None or global_remaining > 0)
+                not gh_cooldown_active
+                and (global_remaining is None or global_remaining > 0)
                 and (visitor_remaining is None or visitor_remaining > 0)
             )
         )
@@ -461,6 +467,17 @@ def get_capabilities(
         allowed_ai_models=allowed_models,
         authenticated_admin=admin_auth,
         admin_auth_configured=admin_configured,
+        public_github_rate_limited=gh_cooldown_active
+        if settings.PUBLIC_DEMO_MODE
+        else False,
+        public_github_retry_after_seconds=(
+            gh_retry_after
+            if (settings.PUBLIC_DEMO_MODE and gh_cooldown_active)
+            else None
+        ),
+        public_github_reset_at=(
+            gh_reset_at if (settings.PUBLIC_DEMO_MODE and gh_cooldown_active) else None
+        ),
         limits=PublicLimitsOut(
             max_files=settings.PUBLIC_MAX_FILES,
             max_diff_bytes=settings.PUBLIC_MAX_DIFF_BYTES,

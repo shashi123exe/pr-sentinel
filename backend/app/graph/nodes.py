@@ -1,6 +1,7 @@
 """LangGraph workflow node implementations for PR review execution."""
 
 import logging
+import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -29,6 +30,11 @@ from app.schemas.github import ChangedFile, PRMetadata
 from app.services.dedupe import deduplicate_findings
 from app.services.file_filter import filter_and_process_files
 from app.services.github_client import GitHubClient
+from app.services.github_cooldown import (
+    format_utc_reset,
+    get_public_github_cooldown_state,
+    record_public_github_rate_limit,
+)
 from app.services.persistence import save_review_results
 from app.services.url_parser import parse_pr_url
 from app.services.validation import FindingValidator
@@ -58,37 +64,67 @@ class GraphDependencies:
         self.timeout_seconds = timeout_seconds
         self.submission_scope = submission_scope
         self.app_config = app_config
-        self._managed_github_client: GitHubClient | None = None
+        self._managed_public_github_client: GitHubClient | None = None
+        self._managed_private_github_client: GitHubClient | None = None
 
     def get_app_config(self) -> Settings:
         """Return injected or global application configuration."""
         return self.app_config or get_settings()
 
     def get_github_client(self, public_only: bool = False) -> GitHubClient:
-        """Return configured or injected GitHub API client.
+        """Return scope-isolated GitHub API client.
 
-        When public_only=True (or submission_scope == 'public_visitor'), never
-        uses server-side GITHUB_TOKEN credentials.
+        Public and private managed clients are cached separately so a scope
+        transition can never reuse credentials from the other scope.
         """
         if self.github_client is not None:
             return self.github_client
-        if self._managed_github_client is None:
-            use_public_only = public_only or (self.submission_scope == "public_visitor")
-            if use_public_only:
-                self._managed_github_client = GitHubClient(
-                    token=None,
-                    allow_env_token=False,
+
+        use_public_only = public_only or (self.submission_scope == "public_visitor")
+        cfg = self.get_app_config()
+        if use_public_only:
+            if self._managed_public_github_client is None:
+                admin_raw = (
+                    cfg.GITHUB_TOKEN.get_secret_value().strip()
+                    if cfg.GITHUB_TOKEN
+                    else ""
                 )
-            else:
-                token = self.get_app_config().GITHUB_TOKEN
-                self._managed_github_client = GitHubClient(token=token)
-        return self._managed_github_client
+                public_raw = (
+                    cfg.PUBLIC_GITHUB_READ_TOKEN.get_secret_value().strip()
+                    if cfg.PUBLIC_GITHUB_READ_TOKEN
+                    else ""
+                )
+                if (
+                    admin_raw
+                    and public_raw
+                    and secrets.compare_digest(admin_raw, public_raw)
+                ):
+                    raise ValueError(
+                        "GITHUB_TOKEN and PUBLIC_GITHUB_READ_TOKEN must be distinct "
+                        "credentials."
+                    )
+                self._managed_public_github_client = GitHubClient(
+                    token=cfg.PUBLIC_GITHUB_READ_TOKEN,
+                    allow_env_token=False,
+                    public_mode=True,
+                )
+            return self._managed_public_github_client
+
+        if self._managed_private_github_client is None:
+            self._managed_private_github_client = GitHubClient(
+                token=cfg.GITHUB_TOKEN,
+                public_mode=False,
+            )
+        return self._managed_private_github_client
 
     async def aclose(self) -> None:
         """Close any managed HTTP or API clients created by dependencies."""
-        if self._managed_github_client is not None:
-            await self._managed_github_client.aclose()
-            self._managed_github_client = None
+        if self._managed_public_github_client is not None:
+            await self._managed_public_github_client.aclose()
+            self._managed_public_github_client = None
+        if self._managed_private_github_client is not None:
+            await self._managed_private_github_client.aclose()
+            self._managed_private_github_client = None
 
     def get_analysis_runner(self) -> StaticAnalysisRunner:
         """Return configured or injected static analysis runner."""
@@ -159,6 +195,34 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
     cfg = deps.get_app_config()
 
     try:
+        if is_public:
+            cooldown_active, reset_at, _ = get_public_github_cooldown_state()
+            if cooldown_active:
+                hint = (
+                    f"Please try again after {format_utc_reset(reset_at)}."
+                    if reset_at is not None
+                    else "Please try again later."
+                )
+                msg = f"GitHub is temporarily limiting requests. {hint}"
+                logger.info(
+                    "fetch_pr short-circuited for review %s due to active public "
+                    "GitHub cooldown (no outbound request made).",
+                    review_id,
+                )
+                # Return directly without raising into the AppError handler so a
+                # locally blocked job never resets or extends the active cooldown.
+                return {
+                    "failed": True,
+                    "errors": state.get("errors", [])
+                    + [
+                        {
+                            "code": "github_rate_limited",
+                            "message": msg,
+                            "stage": "fetch_pr",
+                        }
+                    ],
+                }
+
         parsed = parse_pr_url(state["pr_url"])
 
         with deps.session_factory() as db:
@@ -178,9 +242,13 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
             )
 
         gh_client = deps.get_github_client(public_only=is_public)
-        snapshot = await gh_client.fetch_pr_snapshot(parsed, effective_settings)
+        snapshot = await gh_client.fetch_pr_snapshot(
+            parsed,
+            effective_settings,
+            require_public=is_public,
+        )
 
-        if is_public and snapshot.metadata.is_private:
+        if is_public and snapshot.metadata.is_private is not False:
             raise AppError(
                 code="private_repo_not_allowed",
                 message=(
@@ -218,6 +286,15 @@ async def fetch_pr(state: ReviewState, deps: GraphDependencies) -> dict[str, Any
         }
 
     except AppError as exc:
+        if is_public and exc.code == "github_rate_limited":
+            reset_iso = (exc.headers or {}).get("X-RateLimit-Reset-At")
+            reset_dt: datetime | None = None
+            if reset_iso:
+                try:
+                    reset_dt = datetime.fromisoformat(reset_iso)
+                except ValueError:
+                    reset_dt = None
+            record_public_github_rate_limit(reset_dt)
         logger.error(
             "fetch_pr node failed for review %s [%s]: %s",
             review_id,
@@ -362,7 +439,23 @@ async def static_analysis(
         repo = parsed_pr.get("repo", "")
         head_sha = pr_meta.get("head_sha", "")
 
-        gh_client = deps.get_github_client()
+        scope = state.get("submission_scope") or deps.submission_scope
+        is_public = scope == "public_visitor"
+        if is_public:
+            cooldown_active, reset_at, _ = get_public_github_cooldown_state()
+            if cooldown_active:
+                hint = (
+                    f"Please try again after {format_utc_reset(reset_at)}."
+                    if reset_at is not None
+                    else "Please try again later."
+                )
+                raise AppError(
+                    code="github_rate_limited",
+                    message=f"GitHub is temporarily limiting requests. {hint}",
+                    status_code=429,
+                )
+
+        gh_client = deps.get_github_client(public_only=is_public)
         file_contents: dict[str, str] = {}
         for pf in eligible:
             content = await gh_client.get_file_content(
@@ -435,7 +528,23 @@ async def retrieve_context(
         repo = parsed_pr.get("repo", "")
         head_sha = pr_meta.get("head_sha", "")
 
-        gh_client = deps.get_github_client()
+        scope = state.get("submission_scope") or deps.submission_scope
+        is_public = scope == "public_visitor"
+        if is_public:
+            cooldown_active, reset_at, _ = get_public_github_cooldown_state()
+            if cooldown_active:
+                hint = (
+                    f"Please try again after {format_utc_reset(reset_at)}."
+                    if reset_at is not None
+                    else "Please try again later."
+                )
+                raise AppError(
+                    code="github_rate_limited",
+                    message=f"GitHub is temporarily limiting requests. {hint}",
+                    status_code=429,
+                )
+
+        gh_client = deps.get_github_client(public_only=is_public)
         retriever = KeywordSymbolRetriever(github_client=gh_client)
 
         context_req = ContextRequest(

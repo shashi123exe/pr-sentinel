@@ -178,6 +178,9 @@ export interface CapabilitiesOut {
   allowed_ai_models: string[];
   authenticated_admin: boolean;
   admin_auth_configured: boolean;
+  public_github_rate_limited?: boolean;
+  public_github_retry_after_seconds?: number | null;
+  public_github_reset_at?: string | null;
   limits: PublicLimitsOut;
 }
 

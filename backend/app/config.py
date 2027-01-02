@@ -1,9 +1,11 @@
 """Application configuration management using Pydantic Settings."""
 
+import secrets
 from functools import lru_cache
 from pathlib import Path
+from typing import Self
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Locate backend root and project root .env files safely
@@ -22,12 +24,20 @@ class Settings(BaseSettings):
         env_file=ENV_FILES,
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     # Authentication & Integrations
     GITHUB_TOKEN: SecretStr | None = Field(
         default=None,
-        description="GitHub personal access token for API requests",
+        description="GitHub personal access token for admin/private API requests",
+    )
+    PUBLIC_GITHUB_READ_TOKEN: SecretStr | None = Field(
+        default=None,
+        description=(
+            "Optional dedicated fine-grained read-only GitHub token for public "
+            "repository PR fetches only (never falls back to GITHUB_TOKEN)"
+        ),
     )
     GEMINI_API_KEY: SecretStr | None = Field(
         default=None,
@@ -189,6 +199,24 @@ class Settings(BaseSettings):
         return [
             m.strip() for m in self.PUBLIC_ALLOWED_AI_MODELS.split(",") if m.strip()
         ]
+
+    @model_validator(mode="after")
+    def validate_distinct_github_tokens(self) -> Self:
+        """Reject identical non-empty GITHUB_TOKEN and PUBLIC_GITHUB_READ_TOKEN."""
+        admin_tok = (
+            self.GITHUB_TOKEN.get_secret_value().strip() if self.GITHUB_TOKEN else ""
+        )
+        public_tok = (
+            self.PUBLIC_GITHUB_READ_TOKEN.get_secret_value().strip()
+            if self.PUBLIC_GITHUB_READ_TOKEN
+            else ""
+        )
+        if admin_tok and public_tok and secrets.compare_digest(admin_tok, public_tok):
+            raise ValueError(
+                "GITHUB_TOKEN and PUBLIC_GITHUB_READ_TOKEN must be distinct "
+                "credentials."
+            )
+        return self
 
     def validate_production_safeguards(self) -> None:
         """Fail closed at startup when production safeguards are enabled."""

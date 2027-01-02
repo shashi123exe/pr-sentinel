@@ -15,6 +15,13 @@ from app.config import get_settings
 from app.db.models import AppSettings
 from app.errors import AppError
 from app.schemas.github import ChangedFile, PRMetadata, PRSnapshot
+from app.services.github_cooldown import (
+    DEFAULT_COOLDOWN_SECONDS,
+    compute_retry_after_seconds,
+    format_utc_reset,
+    parse_rate_limit_reset,
+    record_public_github_rate_limit,
+)
 from app.services.url_parser import ParsedPR
 
 logger = logging.getLogger(__name__)
@@ -45,17 +52,23 @@ class GitHubClient:
         retry_attempts: int = 2,
         backoff_factor: float = 0.5,
         allow_env_token: bool = True,
+        public_mode: bool = False,
     ) -> None:
         self._retry_attempts = retry_attempts
         self._backoff_factor = backoff_factor
+        self._public_mode = public_mode
 
-        # Resolve GitHub token from parameter or app settings (only if allowed)
+        # Resolve GitHub token from parameter or app settings (only if allowed).
+        # Public mode must NEVER fall back to the admin GITHUB_TOKEN.
         if token is not None:
             if isinstance(token, str):
-                self._token: SecretStr | None = SecretStr(token) if token else None
+                stripped = token.strip()
+                self._token: SecretStr | None = (
+                    SecretStr(stripped) if stripped else None
+                )
             else:
-                self._token = token
-        elif allow_env_token:
+                self._token = token if token.get_secret_value().strip() else None
+        elif allow_env_token and not public_mode:
             settings = get_settings()
             self._token = settings.GITHUB_TOKEN
         else:
@@ -166,24 +179,110 @@ class GitHubClient:
                     await asyncio.sleep(delay)
                     continue
                 logger.error("GitHub API request failed after retries: %s", exc)
+                msg = (
+                    "GitHub is temporarily unavailable. Please try again later."
+                    if self._public_mode
+                    else "GitHub API is currently unavailable or timed out."
+                )
                 raise AppError(
                     code="github_unavailable",
-                    message="GitHub API is currently unavailable or timed out.",
+                    message=msg,
                     status_code=503,
                 ) from exc
 
         # Fallback if loop exited without response
         if last_exc:
+            msg = (
+                "GitHub is temporarily unavailable. Please try again later."
+                if self._public_mode
+                else "GitHub API is currently unavailable or timed out."
+            )
             raise AppError(
                 code="github_unavailable",
-                message="GitHub API is currently unavailable or timed out.",
+                message=msg,
                 status_code=503,
             ) from last_exc
 
         raise AppError(
             code="github_unavailable",
-            message="GitHub API request could not be completed.",
+            message=(
+                "GitHub is temporarily unavailable. Please try again later."
+                if self._public_mode
+                else "GitHub API request could not be completed."
+            ),
             status_code=503,
+        )
+
+    def _raise_rate_limited(self, response: httpx.Response) -> None:
+        """Build a safe rate-limit AppError and record public cooldown if public."""
+        now = datetime.datetime.now(datetime.UTC)
+        retry_after_header = response.headers.get("retry-after")
+        reset_header = response.headers.get("x-ratelimit-reset")
+        remaining_header = response.headers.get("x-ratelimit-remaining")
+        parsed_reset = parse_rate_limit_reset(
+            retry_after_header,
+            reset_header,
+            remaining_header=remaining_header,
+            now=now,
+        )
+
+        if self._public_mode:
+            effective_reset = record_public_github_rate_limit(
+                parsed_reset,
+                now=now,
+            )
+            retry_seconds = max(
+                1, compute_retry_after_seconds(effective_reset, now=now)
+            )
+            if parsed_reset is not None:
+                message = (
+                    "GitHub is temporarily limiting requests. "
+                    f"Please try again after {format_utc_reset(effective_reset)}."
+                )
+            else:
+                message = (
+                    "GitHub is temporarily limiting requests. Please try again later."
+                )
+            raise AppError(
+                code="github_rate_limited",
+                message=message,
+                status_code=429,
+                headers={
+                    "Retry-After": str(retry_seconds),
+                    "X-RateLimit-Reset-At": effective_reset.isoformat(),
+                },
+            )
+
+        reset_msg = ""
+        headers: dict[str, str] = {}
+        if parsed_reset is not None:
+            retry_seconds = max(1, compute_retry_after_seconds(parsed_reset, now=now))
+            headers["Retry-After"] = str(retry_seconds)
+            headers["X-RateLimit-Reset-At"] = parsed_reset.isoformat()
+            reset_msg = f" Resets at {format_utc_reset(parsed_reset)}."
+        elif reset_header:
+            try:
+                reset_epoch = int(reset_header.strip())
+                if reset_epoch > 0:
+                    raw_reset_dt = datetime.datetime.fromtimestamp(
+                        reset_epoch, tz=datetime.UTC
+                    )
+                    reset_msg = f" Resets at {format_utc_reset(raw_reset_dt)}."
+            except (ValueError, OSError, OverflowError):
+                pass
+            headers["Retry-After"] = str(DEFAULT_COOLDOWN_SECONDS)
+        else:
+            headers["Retry-After"] = str(DEFAULT_COOLDOWN_SECONDS)
+
+        auth_advice = (
+            " Configure a valid GITHUB_TOKEN in your environment "
+            "to increase rate limits."
+        )
+        raise AppError(
+            code="github_rate_limited",
+            message=f"GitHub API rate limit exceeded.{reset_msg}{auth_advice}",
+            status_code=429,
+            headers=headers,
         )
 
     def _handle_error_response(self, response: httpx.Response) -> None:
@@ -200,41 +299,34 @@ class GitHubClient:
 
         # 401 Unauthorized
         if status_code == 401:
+            msg = (
+                "GitHub authentication failed for public repository access."
+                if self._public_mode
+                else "GitHub authentication failed. Please verify GITHUB_TOKEN."
+            )
             raise AppError(
                 code="github_auth_failed",
-                message="GitHub authentication failed. Please verify GITHUB_TOKEN.",
+                message=msg,
                 status_code=401,
             )
 
-        # 403 Forbidden / Rate Limited
+        # 429 Too Many Requests (primary or secondary rate limit)
+        if status_code == 429:
+            self._raise_rate_limited(response)
+
+        # 403 Forbidden / Primary or Secondary Rate Limited
         if status_code == 403:
             remaining = response.headers.get("x-ratelimit-remaining")
-            reset_header = response.headers.get("x-ratelimit-reset")
+            retry_after = response.headers.get("retry-after")
+            body_lower = response.text.lower()
 
-            # Check if 403 is due to rate limiting
-            if remaining == "0" or "rate limit" in response.text.lower():
-                reset_msg = ""
-                if reset_header:
-                    try:
-                        reset_epoch = int(reset_header)
-                        reset_dt = datetime.datetime.fromtimestamp(
-                            reset_epoch, tz=datetime.UTC
-                        )
-                        reset_msg = (
-                            f" Resets at {reset_dt.strftime('%Y-%m-%d %H:%M:%S UTC')}."
-                        )
-                    except (ValueError, OSError):
-                        pass
-
-                auth_advice = (
-                    " Configure a valid GITHUB_TOKEN in your environment "
-                    "to increase rate limits."
-                )
-                raise AppError(
-                    code="github_rate_limited",
-                    message=f"GitHub API rate limit exceeded.{reset_msg}{auth_advice}",
-                    status_code=429,
-                )
+            if (
+                remaining == "0"
+                or retry_after is not None
+                or "rate limit" in body_lower
+                or "abuse" in body_lower
+            ):
+                self._raise_rate_limited(response)
 
             raise AppError(
                 code="github_forbidden",
@@ -244,9 +336,14 @@ class GitHubClient:
 
         # 5xx Server Errors
         if status_code >= 500:
+            msg = (
+                "GitHub is temporarily unavailable. Please try again later."
+                if self._public_mode
+                else "GitHub API experienced an outage or server error."
+            )
             raise AppError(
                 code="github_unavailable",
-                message="GitHub API experienced an outage or server error.",
+                message=msg,
                 status_code=503,
             )
 
@@ -453,12 +550,23 @@ class GitHubClient:
         self,
         parsed: ParsedPR,
         settings: AppSettings | None = None,
+        require_public: bool = False,
     ) -> PRSnapshot:
         """Orchestrate retrieval of PR metadata and changed files snapshot."""
         max_files = settings.max_files if settings is not None else 50
 
         # Fetch metadata
         metadata = await self.get_pull(parsed.owner, parsed.repo, parsed.number)
+
+        # Enforce explicit public repository visibility before fetching files
+        if (require_public or self._public_mode) and metadata.is_private is not False:
+            raise AppError(
+                code="private_repo_not_allowed",
+                message=(
+                    "Only public GitHub repositories are supported in public demo mode."
+                ),
+                status_code=403,
+            )
 
         # Retrieve changed files up to max_files
         files, is_truncated = await self.list_pull_files(

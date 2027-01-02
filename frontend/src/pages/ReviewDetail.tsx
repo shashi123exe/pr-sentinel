@@ -45,6 +45,48 @@ import {
   isNonRoutineReviewWarning,
 } from '../utils/reviewWorkspace';
 
+function formatVisitorErrorMessage(
+  errorCode: string | null | undefined,
+  rawMessage: string | null | undefined,
+  isAdmin: boolean
+): string {
+  const fallback = 'An unexpected error occurred during review processing.';
+  if (!rawMessage || !rawMessage.trim()) return fallback;
+  if (isAdmin) return rawMessage;
+
+  const msg = rawMessage.trim();
+  const mentionsTokenOrEnv =
+    /GITHUB_TOKEN|PUBLIC_GITHUB_READ_TOKEN|environment|Configure a valid/i.test(msg);
+
+  if (errorCode === 'github_rate_limited') {
+    const match = msg.match(/(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?\s*UTC)/i);
+    if (match) {
+      const normalizedIso = match[1].replace(/\s*UTC$/i, 'Z').replace(' ', 'T');
+      const parsedMs = Date.parse(normalizedIso);
+      // Never advise retrying after a timestamp that has already passed
+      if (Number.isFinite(parsedMs) && parsedMs > Date.now()) {
+        const rounded = new Date(parsedMs);
+        if (rounded.getSeconds() > 0 || rounded.getMilliseconds() > 0) {
+          rounded.setSeconds(0, 0);
+          rounded.setMinutes(rounded.getMinutes() + 1);
+        }
+        const localTime = rounded.toLocaleTimeString([], {
+          hour: 'numeric',
+          minute: '2-digit',
+        });
+        return `GitHub is temporarily limiting requests. Please try again after ${localTime}.`;
+      }
+    }
+    return 'GitHub is temporarily limiting requests. Please try again later.';
+  }
+
+  if (mentionsTokenOrEnv || errorCode === 'github_auth_failed') {
+    return 'GitHub is temporarily unavailable. Please try again later.';
+  }
+
+  return msg;
+}
+
 const DEFAULT_FILTERS: FindingFilterDraft = {
   severities: [],
   category: '',
@@ -86,8 +128,13 @@ const ReviewDetailInner: React.FC<{ id?: string }> = ({ id }) => {
   const [searchParams, setSearchParams] = useSearchParams();
   const isNarrow = useNarrowSplitBreakpoint();
 
-  const { hasProvider, isLoadingCapabilities, isPublicDemoMode, isAdmin } =
-    useCapabilities();
+  const {
+    hasProvider,
+    capabilities,
+    isLoadingCapabilities,
+    isPublicDemoMode,
+    isAdmin,
+  } = useCapabilities();
 
   const [review, setReview] = useState<ReviewOut | null>(null);
   const [findings, setFindings] = useState<FindingOut[]>([]);
@@ -821,27 +868,52 @@ const ReviewDetailInner: React.FC<{ id?: string }> = ({ id }) => {
                   : 'failed-review-notice'
               }
             >
-              <AlertTriangle size={17} aria-hidden="true" />
-              <div className="ps-review-notice-copy">
-                <strong>
-                  {isPreAnalysisFailure
-                    ? 'Review failed before analysis'
-                    : 'Review did not complete all stages.'}
-                </strong>{' '}
-                <span>
-                  {review.error_message ||
-                    'An unexpected error occurred during review processing.'}
-                  {review.error_code ? ` (${review.error_code})` : ''}
-                </span>
+              <div className="ps-review-notice-body">
+                <AlertTriangle
+                  size={17}
+                  className="ps-review-notice-icon"
+                  aria-hidden="true"
+                />
+                <div className="ps-review-notice-copy">
+                  <strong>
+                    {isPreAnalysisFailure
+                      ? 'Review failed before analysis'
+                      : 'Review did not complete all stages.'}
+                  </strong>
+                  <span>
+                    {formatVisitorErrorMessage(
+                      review.error_code,
+                      review.error_message,
+                      isAdmin
+                    )}
+                    {isAdmin && review.error_code ? ` (${review.error_code})` : ''}
+                  </span>
+                  <span className="ps-review-notice-hint">
+                    Refreshing reloads the saved status and does not rerun this review.
+                  </span>
+                </div>
               </div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleManualRefresh}
-                data-testid="refresh-status-btn"
-              >
-                Refresh status
-              </button>
+              <div className="ps-review-notice-actions">
+                {!isAdmin &&
+                  (!hasProvider ||
+                    capabilities?.public_submissions_available !== false) && (
+                    <Link
+                      to="/"
+                      className="btn btn-primary btn-sm ps-review-notice-action"
+                      data-testid="submit-another-review-link"
+                    >
+                      New review
+                    </Link>
+                  )}
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm ps-review-notice-action"
+                  onClick={handleManualRefresh}
+                  data-testid="refresh-status-btn"
+                >
+                  Refresh status
+                </button>
+              </div>
             </div>
           )}
 

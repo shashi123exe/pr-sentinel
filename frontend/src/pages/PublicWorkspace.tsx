@@ -21,6 +21,26 @@ import { ExampleReviewCard } from '../components/workspace/ExampleReviewCard';
 import { FindingDetailDrawer } from '../components/findings/FindingDetailDrawer';
 import { StatusPill } from '../components/badges/StatusPill';
 
+function formatLocalResetTime(iso: string | null | undefined): string | null {
+  if (!iso) return null;
+  const parsedMs = Date.parse(iso);
+  if (!Number.isFinite(parsedMs) || parsedMs <= Date.now()) return null;
+  try {
+    // Round up to the next whole minute so displayed time is never early
+    const rounded = new Date(parsedMs);
+    if (rounded.getSeconds() > 0 || rounded.getMilliseconds() > 0) {
+      rounded.setSeconds(0, 0);
+      rounded.setMinutes(rounded.getMinutes() + 1);
+    }
+    return rounded.toLocaleTimeString([], {
+      hour: 'numeric',
+      minute: '2-digit',
+    });
+  } catch {
+    return null;
+  }
+}
+
 function describeModeStatus(capabilities: CapabilitiesOut): {
   label: string;
   isWarning: boolean;
@@ -36,6 +56,19 @@ function describeModeStatus(capabilities: CapabilitiesOut): {
       isAiAssisted: false,
       disabled: true,
       disabledReason: 'Public pull request submissions are currently disabled on this server.',
+    };
+  }
+
+  if (capabilities.public_github_rate_limited) {
+    const localTime = formatLocalResetTime(capabilities.public_github_reset_at);
+    return {
+      label: 'GitHub rate limit active',
+      isWarning: true,
+      isAiAssisted: false,
+      disabled: true,
+      disabledReason: localTime
+        ? `GitHub is temporarily limiting requests. Please try again after ${localTime}.`
+        : 'GitHub is temporarily limiting requests. Please try again later.',
     };
   }
 
@@ -468,7 +501,9 @@ export const PublicWorkspace: React.FC = () => {
             <div className="ps-empty-example-copy">
               <p className="ps-empty-example-title">No published reviews yet</p>
               <p className="ps-empty-example-desc">
-                Submit a public GitHub pull request above to start an analysis, or view existing review records in History.
+                {submissionBlockedForVisitor
+                  ? 'New pull request submissions are temporarily unavailable. You can still browse existing review records in History.'
+                  : 'Submit a public GitHub pull request above to start an analysis, or view existing review records in History.'}
               </p>
             </div>
             <Link to="/history" className="btn btn-secondary btn-sm">
@@ -509,7 +544,10 @@ export const PublicWorkspace: React.FC = () => {
                   <span className="ps-recent-count">
                     {rev.status === 'queued' || rev.status === 'running'
                       ? 'Processing'
-                      : `${rev.findings_summary?.total ?? 0} ${(rev.findings_summary?.total ?? 0) === 1 ? 'finding' : 'findings'}`}
+                      : rev.status === 'failed' &&
+                          (rev.findings_summary?.total ?? 0) === 0
+                        ? 'Analysis unavailable'
+                        : `${rev.findings_summary?.total ?? 0} ${(rev.findings_summary?.total ?? 0) === 1 ? 'finding' : 'findings'}`}
                   </span>
                 </div>
               </Link>
