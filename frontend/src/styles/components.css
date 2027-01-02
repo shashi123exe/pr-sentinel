@@ -4900,6 +4900,41 @@
   margin-top: 8px;
 }
 
+.ps-stale-refresh-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 10px;
+  margin-bottom: 12px;
+  border-radius: 6px;
+  border: 1px solid var(--severity-high-border);
+  background-color: var(--severity-high-bg);
+  color: var(--ps-amber);
+  font-size: 12.5px;
+}
+
+.ps-stale-refresh-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ps-stale-retry-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: none;
+  border: none;
+  padding: 0;
+  color: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 @media (max-width: 420px) {
   .ps-tab-label-long {
     display: none;

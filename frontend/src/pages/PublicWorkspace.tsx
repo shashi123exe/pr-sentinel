@@ -11,7 +11,8 @@ import {
 } from 'lucide-react';
 import layersDarkSvg from '../assets/Layers-Dark.svg';
 import layersLightSvg from '../assets/Layers-Light.svg';
-import { apiClient } from '../api/client';
+import { apiClient, ApiClientError } from '../api/client';
+import { validateExampleDetails } from '../utils/exampleValidation';
 import { useCapabilities } from '../context/capabilitiesStore';
 import { useResolvedTheme } from '../hooks/useTheme';
 import type { CapabilitiesOut, FindingOut, ReviewFileOut, ReviewListItem } from '../types/api';
@@ -217,33 +218,44 @@ export const PublicWorkspace: React.FC = () => {
               ),
             ]);
             if (generation !== loadGenerationRef.current) return;
-            const loadedFiles = filesPage.items || [];
-            const loadedFindings = findingsPage.items || [];
-            const expectedFindings = verifiedCompleted.findings_summary?.total ?? 0;
+            const validated = validateExampleDetails(
+              verifiedCompleted,
+              filesPage,
+              findingsPage
+            );
 
-            if (expectedFindings > 0 && loadedFindings.length === 0) {
-              // Inconsistent summary vs detail response: never imply zero findings
-              setExampleFiles(loadedFiles);
-              setExampleFindings([]);
-              setExampleDetailsError(
-                'Example findings could not be loaded cleanly. Open the review to view full details.'
-              );
-            } else {
-              lastLoadedExampleIdRef.current = verifiedCompleted.id;
-              setExampleFiles(loadedFiles);
-              setExampleFindings(loadedFindings);
-              setExampleDetailsError(null);
-            }
-          } catch {
-            if (generation !== loadGenerationRef.current) return;
-            // Preserve last valid details only if they belong to this same review
-            if (lastLoadedExampleIdRef.current !== verifiedCompleted.id) {
+            if (validated.status === 'inconsistent') {
+              lastLoadedExampleIdRef.current = null;
               setExampleFiles([]);
               setExampleFindings([]);
+              setExampleDetailsError(validated.reason);
+            } else {
+              lastLoadedExampleIdRef.current = verifiedCompleted.id;
+              setExampleFiles(validated.files);
+              setExampleFindings(validated.findings);
+              setExampleDetailsError(null);
             }
-            setExampleDetailsError(
-              'Example details are temporarily unavailable. Please retry or open the full review.'
-            );
+          } catch (detailErr) {
+            if (generation !== loadGenerationRef.current) return;
+            const isAuthOrGone =
+              detailErr instanceof ApiClientError &&
+              (detailErr.status === 401 ||
+                detailErr.status === 403 ||
+                detailErr.status === 404);
+            if (isAuthOrGone || lastLoadedExampleIdRef.current !== verifiedCompleted.id) {
+              lastLoadedExampleIdRef.current = null;
+              setExampleFiles([]);
+              setExampleFindings([]);
+              setExampleDetailsError(
+                'Example details are temporarily unavailable. Please retry or open the full review.'
+              );
+            } else {
+              // Same verified published review failed to refresh transiently:
+              // keep last valid results clearly marked as stale with Retry.
+              setExampleDetailsError(
+                'Showing previously loaded results. Refresh failed.'
+              );
+            }
           } finally {
             if (generation === loadGenerationRef.current) {
               setIsLoadingExampleDetails(false);

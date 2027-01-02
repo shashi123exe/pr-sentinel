@@ -114,24 +114,40 @@ export function isCodeLikeSuggestion(text: string): boolean {
   // Unified diff hunks are always code
   if (/^@@\s/.test(trimmed)) return true;
 
-  // Multi-line code blocks
-  if (trimmed.includes('\n')) {
-    const codeLines = trimmed
-      .split('\n')
-      .filter((line) =>
-        /^\s*(?:[+-]\s|def\s|class\s|import\s|from\s|return\s|if\s|for\s|const\s|let\s|function\s|[{}();])/i.test(
-          line
-        )
-      );
-    if (codeLines.length >= 1) return true;
+  const lines = trimmed
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  // Markdown prose bullet lists (e.g. "- Remove unused import") are NOT code
+  const isProseBulletList =
+    lines.length > 1 &&
+    lines.every((l) => /^[-*•]\s+[A-Z][a-z]+/.test(l) || /^\d+\.\s+[A-Z][a-z]+/.test(l));
+  if (isProseBulletList) return false;
+
+  const singleLineCodeRe =
+    /^(?:(?:def|class|import|from|return|const|let|var|if|elif|else|for|while|try|except|with|function|export)\b|[A-Za-z_][\w.]*\s*=\s*[^=]|\w[\w.]*\([^)]*\)\s*;?$|.*\s=>\s.*|.*;$)/;
+
+  if (lines.length === 1) {
+    const line = lines[0];
+    if (
+      /^(?:Remove|Delete|Replace|Rename|Use|Add|Avoid|Consider|Move|Check|Update|Ensure|Verify)\b/i.test(
+        line
+      ) &&
+      !/[=();{}]/.test(line)
+    ) {
+      return false;
+    }
+    return singleLineCodeRe.test(line);
   }
 
-  // Clear single-line code statements (not prose starting with an imperative verb)
-  if (/^(?:Remove|Delete|Replace|Rename|Use|Add|Avoid|Consider|Move|Check|Update|Ensure|Verify)\b/i.test(trimmed)) {
-    return false;
-  }
-
-  return /(?:=>|;\s*$|^(?:const|let|var|def|class|import|from|return)\s)/.test(trimmed);
+  // Multi-line: classify as code when at least half of non-empty lines look like code
+  const codeLineCount = lines.filter((l) =>
+    /^(?:[+-](?!\s+[A-Z][a-z]+\s)|\s*(?:def|class|import|from|return|const|let|var|if|for|while|function)\b|[A-Za-z_][\w.]*\s*=\s*[^=]|\w[\w.]*\(.*\)|[{}])/.test(
+      l
+    )
+  ).length;
+  return codeLineCount > 0 && codeLineCount * 2 >= lines.length;
 }
 
 /**

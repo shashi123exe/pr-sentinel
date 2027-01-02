@@ -488,6 +488,7 @@ describe('Step 2 Public Workspace & Design Correctness', () => {
     const xssExample: ReviewListItem = {
       ...publishedCompletedExample,
       id: 'ex-xss-safe',
+      findings_summary: { critical: 0, high: 0, medium: 0, low: 0, total: 0 },
     };
     vi.spyOn(apiClient, 'getCapabilities').mockResolvedValue(baseCaps);
     vi.spyOn(apiClient, 'listReviews').mockImplementation(async (params) => {

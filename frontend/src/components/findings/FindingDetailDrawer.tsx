@@ -469,6 +469,23 @@ const FindingDetailContent: React.FC<{
                       </span>
                     </div>
                   )}
+                  {finding.title && finding.title !== displayTitle && (
+                    <div className="ps-rd-wide">
+                      <span className="ps-drawer-tech-label">Original title</span>
+                      <span className="ps-drawer-tech-val font-mono">
+                        {finding.title}
+                      </span>
+                    </div>
+                  )}
+                  {finding.explanation &&
+                    finding.explanation !== displayExplanation && (
+                      <div className="ps-rd-wide">
+                        <span className="ps-drawer-tech-label">Original diagnostic</span>
+                        <span className="ps-drawer-tech-val">
+                          {finding.explanation}
+                        </span>
+                      </div>
+                    )}
                 </div>
               )}
             </div>

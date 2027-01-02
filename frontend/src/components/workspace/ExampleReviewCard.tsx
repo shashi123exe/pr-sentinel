@@ -67,12 +67,19 @@ export const ExampleReviewCard: React.FC<ExampleReviewCardProps> = ({
   onInspectFinding,
 }) => {
   const primaryFinding = useMemo(() => selectPrimaryFinding(findings), [findings]);
-  const summaryFindingsCount = review.findings_summary?.total ?? 0;
+  const summaryRawTotal = review.findings_summary?.total;
+  const hasValidSummaryTotal =
+    typeof summaryRawTotal === 'number' &&
+    Number.isInteger(summaryRawTotal) &&
+    summaryRawTotal >= 0;
+  const summaryFindingsCount = hasValidSummaryTotal ? summaryRawTotal : null;
   const hasInconsistentZero =
     !isLoadingDetails &&
     !detailsError &&
-    summaryFindingsCount > 0 &&
-    findings.length === 0;
+    ((summaryFindingsCount === null && findings.length === 0) ||
+      (summaryFindingsCount !== null &&
+        summaryFindingsCount > 0 &&
+        findings.length === 0));
   const hasDetailsUnavailable = Boolean(detailsError) || hasInconsistentZero;
   const primaryTitle = primaryFinding
     ? stripLeadingRulePrefix(primaryFinding.title, primaryFinding.rule_id)
@@ -84,8 +91,8 @@ export const ExampleReviewCard: React.FC<ExampleReviewCardProps> = ({
   const targetFile = useMemo(() => {
     if (!files || files.length === 0) return null;
     if (primaryFinding) {
-      const matched = files.find((f) => f.path === primaryFinding.file_path);
-      if (matched) return matched;
+      // Never pair a finding with an unrelated file's diff
+      return files.find((f) => f.path === primaryFinding.file_path) || null;
     }
     return files.find((f) => Boolean(f.patch && f.patch.trim())) || files[0];
   }, [files, primaryFinding]);
@@ -95,10 +102,14 @@ export const ExampleReviewCard: React.FC<ExampleReviewCardProps> = ({
     [targetFile, primaryFinding]
   );
 
-  const findingsTotal = review.findings_summary?.total ?? findings.length;
   const filesLabel = review.files_changed === 1 ? '1 file' : `${review.files_changed} files`;
-  const findingsLabel =
-    findingsTotal === 1 ? '1 finding' : `${findingsTotal} findings`;
+  const findingsLabel = hasDetailsUnavailable && !primaryFinding
+    ? '— findings'
+    : summaryFindingsCount === null
+      ? '— findings'
+      : summaryFindingsCount === 1
+        ? '1 finding'
+        : `${summaryFindingsCount} findings`;
 
   return (
     <section
@@ -268,6 +279,31 @@ export const ExampleReviewCard: React.FC<ExampleReviewCardProps> = ({
               </div>
             ) : primaryFinding ? (
               <>
+                {detailsError && (
+                  <div
+                    className="ps-stale-refresh-note"
+                    role="status"
+                    data-testid="example-stale-refresh-note"
+                  >
+                    <span>{detailsError}</span>
+                    <div className="ps-stale-refresh-actions">
+                      {onRetryDetails && (
+                        <button
+                          type="button"
+                          className="ps-stale-retry-link"
+                          onClick={onRetryDetails}
+                          data-testid="retry-example-details-btn"
+                        >
+                          <RefreshCw size={12} aria-hidden="true" />
+                          <span>Retry</span>
+                        </button>
+                      )}
+                      <Link to={`/reviews/${review.id}`} className="ps-stale-retry-link">
+                        <span>Open review</span>
+                      </Link>
+                    </div>
+                  </div>
+                )}
                 <div className="ps-finding-meta-row">
                   <span className={`ps-severity-chip is-${primaryFinding.severity}`}>
                     {formatSeverityLabel(primaryFinding.severity)}
