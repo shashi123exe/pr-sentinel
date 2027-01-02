@@ -140,7 +140,7 @@ For full component details and design trade-offs, see [docs/ARCHITECTURE.md](doc
 
 Defined in `backend/app/graph/builder.py` as a compiled LangGraph `StateGraph`:
 
-1. **`fetch_pr`** — Validates the PR URL, checks public cooldown state, fetches PR metadata and changed files, and verifies explicit public repository visibility for public visitor requests.
+1. **`fetch_pr`** — Validates the PR URL, checks public cooldown state, retrieves PR metadata, and verifies explicit public repository visibility for public visitor requests before fetching changed files.
 2. **`process_diff`** — Parses unified diffs into structured hunks, skips unsupported/binary/oversized files, and enforces file and diff-byte caps.
 3. **`static_analysis`** — Fetches changed file contents and executes Ruff, Bandit, and (where supported) ESLint inside temporary directories with stripped environments and timeouts.
 4. **`retrieve_context`** — Extracts surrounding symbol context using deterministic AST/keyword retrieval.
@@ -167,7 +167,7 @@ Defined in `backend/app/graph/builder.py` as a compiled LangGraph `StateGraph`:
 
 ## Key Engineering Decisions
 
-- **Public/admin credential separation:** Public visitor fetches use only optional `PUBLIC_GITHUB_READ_TOKEN` (fine-grained, public repositories read-only) and never fall back to `GITHUB_TOKEN`. Identical non-empty values are rejected with `hide_input_in_errors=True` so validation errors never reveal secrets.
+- **Public/admin credential separation:** Public visitor fetches use only optional `PUBLIC_GITHUB_READ_TOKEN` (fine-grained, public repositories read-only) and never fall back to `GITHUB_TOKEN`. Identical non-empty values are rejected with `hide_input_in_errors=True`, which suppresses raw input values in formatted validation errors.
 - **Fail-closed visibility checks:** `PRMetadata.is_private` defaults to `None`. Public mode requires explicit boolean `private=False` and unambiguous public metadata on **both** base and head repositories before fetching file lists.
 - **Cooldown without self-extension:** Respects `Retry-After` and `x-ratelimit-reset` using ceiling math; locally blocked queued jobs return directly without extending active cooldown. New public submissions during cooldown are rejected before inserting usage-ledger rows.
 - **Append-only quota ledger:** `public_usage_events` tracks rolling 24-hour global, visitor, and hashed-IP caps separately from read-only browsing.
@@ -243,7 +243,7 @@ See [docs/PUBLIC_DEPLOYMENT.md](docs/PUBLIC_DEPLOYMENT.md) for configuration, to
 ## Limitations & Future Work
 
 **Current limitations:**
-- Public demo runs static analysis only (`PUBLIC_AI_ENABLED=false`).
+- Public demo runs static analysis only (`PUBLIC_AI_ENABLED=false` disables Gemini AI for public visitor reviews).
 - Render Free Tier sleeps after ~15 minutes of inactivity (30–60s cold start).
 - GitHub cooldown state is stored in process memory for single-worker deployment (`--workers 1`). Multi-worker scaling would need a shared store such as PostgreSQL or Redis.
 - Static analyzers run in temporary directories with stripped environments and timeouts rather than OS-level kernel sandboxing.
