@@ -205,7 +205,7 @@ export const PublicWorkspace: React.FC = () => {
           setExampleDetailsError(null);
           setIsLoadingExampleDetails(true);
           try {
-            const [filesPage, findingsPage] = await Promise.all([
+            const [filesResult, findingsResult] = await Promise.allSettled([
               apiClient.listReviewFiles(
                 verifiedCompleted.id,
                 { page: 1, page_size: 20 },
@@ -218,43 +218,52 @@ export const PublicWorkspace: React.FC = () => {
               ),
             ]);
             if (generation !== loadGenerationRef.current) return;
-            const validated = validateExampleDetails(
-              verifiedCompleted,
-              filesPage,
-              findingsPage
-            );
 
-            if (validated.status === 'inconsistent') {
-              lastLoadedExampleIdRef.current = null;
-              setExampleFiles([]);
-              setExampleFindings([]);
-              setExampleDetailsError(validated.reason);
-            } else {
-              lastLoadedExampleIdRef.current = verifiedCompleted.id;
-              setExampleFiles(validated.files);
-              setExampleFindings(validated.findings);
-              setExampleDetailsError(null);
-            }
-          } catch (detailErr) {
-            if (generation !== loadGenerationRef.current) return;
-            const isAuthOrGone =
-              detailErr instanceof ApiClientError &&
-              (detailErr.status === 401 ||
-                detailErr.status === 403 ||
-                detailErr.status === 404);
-            if (isAuthOrGone || lastLoadedExampleIdRef.current !== verifiedCompleted.id) {
-              lastLoadedExampleIdRef.current = null;
-              setExampleFiles([]);
-              setExampleFindings([]);
-              setExampleDetailsError(
-                'Example details are temporarily unavailable. Please retry or open the full review.'
+            const rejections: unknown[] = [];
+            if (filesResult.status === 'rejected') rejections.push(filesResult.reason);
+            if (findingsResult.status === 'rejected') rejections.push(findingsResult.reason);
+
+            if (rejections.length > 0) {
+              const hasAuthOrGone = rejections.some(
+                (err) =>
+                  err instanceof ApiClientError &&
+                  (err.status === 401 || err.status === 403 || err.status === 404)
               );
-            } else {
-              // Same verified published review failed to refresh transiently:
-              // keep last valid results clearly marked as stale with Retry.
-              setExampleDetailsError(
-                'Showing previously loaded results. Refresh failed.'
+              if (hasAuthOrGone || lastLoadedExampleIdRef.current !== verifiedCompleted.id) {
+                lastLoadedExampleIdRef.current = null;
+                setExampleFiles([]);
+                setExampleFindings([]);
+                setExampleDetailsError(
+                  'Example details are temporarily unavailable. Please retry or open the full review.'
+                );
+              } else {
+                // Both endpoints settled and every rejection was transient:
+                // keep last valid results for the same verified review ID.
+                setExampleDetailsError(
+                  'Showing previously loaded results. Refresh failed.'
+                );
+              }
+            } else if (
+              filesResult.status === 'fulfilled' &&
+              findingsResult.status === 'fulfilled'
+            ) {
+              const validated = validateExampleDetails(
+                verifiedCompleted,
+                filesResult.value,
+                findingsResult.value
               );
+
+              if (validated.status === 'inconsistent') {
+                lastLoadedExampleIdRef.current = null;
+                setExampleFiles([]);
+                setExampleFindings([]);
+                setExampleDetailsError(validated.reason);
+              } else {
+                lastLoadedExampleIdRef.current = verifiedCompleted.id;
+                setExampleFiles(validated.files);
+                setExampleFindings(validated.findings);
+                setExampleDetailsError(null);
+              }
             }
           } finally {
             if (generation === loadGenerationRef.current) {

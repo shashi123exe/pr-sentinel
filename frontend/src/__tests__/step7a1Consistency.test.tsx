@@ -229,3 +229,157 @@ describe('Step 7A.1 presentation, refresh recovery, and pairing', () => {
     expect(findingsSpy).toHaveBeenCalledTimes(4);
   });
 });
+
+
+// ==============================================================================
+// Step 7B: Concurrent Error Handling (Deferred Promises) & Impossible Counts
+// ==============================================================================
+
+function createDeferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+describe('Step 7B impossible finding counts', () => {
+  it('rejects items.length > total and keeps pagination & zero safeguards', () => {
+    const files = { items: [makeFile('src/pricing.py')], total: 1, page: 1, page_size: 20 };
+    const f1 = makeFinding({ id: 1 });
+    const f2 = makeFinding({ id: 2 });
+    const f3 = makeFinding({ id: 3 });
+
+    expect(
+      validateExampleDetails(
+        makeReview({ findings_summary: { critical: 0, high: 0, medium: 0, low: 1, total: 1 } }),
+        files,
+        { items: [f1, f2], total: 1, page: 1, page_size: 20 }
+      ).status
+    ).toBe('inconsistent');
+
+    expect(
+      validateExampleDetails(
+        makeReview({ findings_summary: { critical: 0, high: 0, medium: 0, low: 2, total: 2 } }),
+        files,
+        { items: [f1, f2, f3], total: 2, page: 1, page_size: 20 }
+      ).status
+    ).toBe('inconsistent');
+
+    expect(
+      validateExampleDetails(
+        makeReview({ findings_summary: { critical: 0, high: 0, medium: 0, low: 12, total: 12 } }),
+        files,
+        { items: [f1], total: 12, page: 1, page_size: 20 }
+      ).status
+    ).toBe('ready');
+
+    expect(
+      validateExampleDetails(
+        makeReview({ findings_summary: { critical: 0, high: 0, medium: 0, low: 2, total: 2 } }),
+        files,
+        { items: [f1, f2], total: 2, page: 1, page_size: 20 }
+      ).status
+    ).toBe('ready');
+
+    expect(
+      validateExampleDetails(
+        makeReview({ findings_summary: { critical: 0, high: 0, medium: 0, low: 0, total: 0 } }),
+        files,
+        { items: [], total: 0, page: 1, page_size: 20 }
+      ).status
+    ).toBe('zero_findings');
+  });
+});
+
+describe('Step 7B concurrent detail rejection order', () => {
+  it.each([
+    ['files 500 first, findings 403 second', 'files', 500, 'findings', 403],
+    ['findings 500 first, files 403 second', 'findings', 500, 'files', 403],
+    ['files 403 first, findings 500 second', 'files', 403, 'findings', 500],
+    ['findings 403 first, files 500 second', 'findings', 403, 'files', 500],
+    ['files 500 first, findings 401 second', 'files', 500, 'findings', 401],
+    ['findings 500 first, files 404 second', 'findings', 500, 'files', 404],
+  ] as const)(
+    'clears stale cached details when %s',
+    async (_label, firstKey, firstStatus, secondKey, secondStatus) => {
+      const createSpy = vi.spyOn(apiClient, 'createReview');
+      vi.spyOn(apiClient, 'listReviews').mockResolvedValue({
+        items: [makeReview()],
+        total: 1,
+        page: 1,
+        page_size: 10,
+      });
+
+      const dFiles = createDeferred<{ items: ReviewFileOut[]; total: number; page: number; page_size: number }>();
+      const dFindings = createDeferred<{ items: FindingOut[]; total: number; page: number; page_size: number }>();
+
+      const filesSpy = vi
+        .spyOn(apiClient, 'listReviewFiles')
+        .mockResolvedValueOnce({
+          items: [makeFile('src/pricing.py')],
+          total: 1,
+          page: 1,
+          page_size: 20,
+        })
+        .mockImplementationOnce(() => dFiles.promise)
+        .mockResolvedValueOnce({
+          items: [makeFile('src/pricing.py')],
+          total: 1,
+          page: 1,
+          page_size: 20,
+        });
+
+      const findingsSpy = vi
+        .spyOn(apiClient, 'listReviewFindings')
+        .mockResolvedValueOnce({
+          items: [makeFinding()],
+          total: 1,
+          page: 1,
+          page_size: 20,
+        })
+        .mockImplementationOnce(() => dFindings.promise)
+        .mockResolvedValueOnce({
+          items: [makeFinding()],
+          total: 1,
+          page: 1,
+          page_size: 20,
+        });
+
+      render(
+        <MemoryRouter>
+          <PublicWorkspace />
+        </MemoryRouter>
+      );
+
+      // Initial valid load
+      expect(await screen.findByText(/imported but unused/i)).toBeInTheDocument();
+
+      // Trigger refresh where both endpoints reject in controlled order
+      fireEvent(window, new Event('pr-sentinel:token-updated'));
+      await waitFor(() => {
+        expect(filesSpy).toHaveBeenCalledTimes(2);
+        expect(findingsSpy).toHaveBeenCalledTimes(2);
+      });
+
+      const rejectFirst = firstKey === 'files' ? dFiles.reject : dFindings.reject;
+      const rejectSecond = secondKey === 'files' ? dFiles.reject : dFindings.reject;
+
+      rejectFirst(new ApiClientError(firstStatus, 'err1', `HTTP ${firstStatus}`));
+      await Promise.resolve();
+      rejectSecond(new ApiClientError(secondStatus, 'err2', `HTTP ${secondStatus}`));
+
+      // Stale cached findings AND file excerpt must be cleared completely
+      expect(await screen.findByTestId('example-details-unavailable')).toBeInTheDocument();
+      expect(screen.queryByText(/imported but unused/i)).not.toBeInTheDocument();
+      expect(screen.queryByText('src/pricing.py')).not.toBeInTheDocument();
+
+      // Retry restores normal rendering without submitting any review
+      fireEvent.click(screen.getByTestId('retry-example-details-btn'));
+      expect(await screen.findByText(/imported but unused/i)).toBeInTheDocument();
+      expect(createSpy).not.toHaveBeenCalled();
+    }
+  );
+});

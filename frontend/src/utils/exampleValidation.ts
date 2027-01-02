@@ -71,6 +71,13 @@ export function validateExampleDetails(
     };
   }
 
+  if (findingsPage.items.length > pageTotal) {
+    return {
+      status: 'inconsistent',
+      reason: 'Example findings response contained more items than its reported total.',
+    };
+  }
+
   if (pageTotal === 0) {
     return {
       status: 'zero_findings',
